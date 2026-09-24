@@ -12,8 +12,17 @@ from .app_helpers import MEDIA_EXTENSIONS, PUBLIC_ACCOUNT_ID, format_size, local
 from .app_workers import CopyThread, DeleteThread, RelocateThread, TaskThread, UploadThread
 from .database import AccountRecord, IndexedEntry, classify_file, everything_search_match
 from .image_bed import IMAGE_EXTENSIONS
+from .remote_archive import ArchiveMember
 from .service import ModelScopeService, ModelScopeWebService, RemoteEntry, Repository, normalize_remote_path, parse_modelscope_repository_url, repository_directories
 from .web_session import ModelScopeWebSession, delete_repository_file
+
+
+def remote_archive_root_for_path(sources: dict[str, RemoteEntry], path: str) -> str:
+    target = path.strip("/")
+    for root in sources:
+        if target == root or target.startswith(root + "/"):
+            return root
+    return ""
 
 
 class RepositoryBrowserMixin:
@@ -76,6 +85,9 @@ class RepositoryBrowserMixin:
             self.selected_repo
             and not self.selected_repo_public
             and self._token_service_for_repo(self.selected_repo) is not None
+            and not remote_archive_root_for_path(
+                getattr(self, "remote_archive_sources", {}), getattr(self, "current_directory_path", ""),
+            )
         )
         self.upload_file_button.setEnabled(writable)
         self.upload_folder_button.setEnabled(writable)
@@ -463,6 +475,7 @@ class RepositoryBrowserMixin:
         self._run_task(lambda: self.service.list_entries(repo), self._files_loaded, "正在读取仓库目录…")
 
     def _files_loaded(self, entries: list[RemoteEntry], persist: bool = True) -> None:
+        self.remote_archive_sources.clear()
         self.remote_entries = entries
         self.remote_direct_cache.clear()
         self._reset_thumbnail_queue(entries)
@@ -602,6 +615,34 @@ class RepositoryBrowserMixin:
         if self.resource_view_mode == "thumbnails":
             self.remote_thumbnail_list.setUpdatesEnabled(True)
         self._update_remote_selection_actions()
+
+    def _remote_archive_root_for_path(self, path: str) -> str:
+        return remote_archive_root_for_path(self.remote_archive_sources, path)
+
+    def _enter_remote_archive(self, source: RemoteEntry, members: list[ArchiveMember]) -> None:
+        root = source.path.strip("/")
+        prefix = root + "/"
+        self.remote_entries = [
+            entry for entry in self.remote_entries
+            if entry.path != root and not entry.path.startswith(prefix)
+        ]
+        self.remote_archive_sources[root] = source
+        self.remote_entries.append(RemoteEntry(
+            root, size=source.size, sha256=source.sha256, is_dir=True,
+            blob_id=source.blob_id, last_modified=source.last_modified, storage="archive",
+        ))
+        self.remote_entries.extend(
+            RemoteEntry(f"{root}/{member.path}", size=member.size, is_dir=member.is_dir, storage="archive")
+            for member in members
+        )
+        self.remote_direct_cache.clear()
+        self._populate_remote_tree(
+            self.remote_tree, self.remote_entries, self.selected_repo, self.selected_repo_public,
+        )
+        self._set_current_directory(root)
+        self._select_remote_directory(root)
+        self._render_remote_details()
+        self._schedule_visible_thumbnails()
 
     @staticmethod
     def _direct_remote_entries(entries: list[RemoteEntry], folder: str) -> list[RemoteEntry]:
@@ -802,7 +843,13 @@ class RepositoryBrowserMixin:
 
     def _update_remote_selection_actions(self) -> None:
         selected = self._selected_visible_remote_entries()
-        available = bool(selected and self.selected_repo is not None and self.service is not None)
+        available = bool(
+            selected and self.selected_repo is not None and self.service is not None
+            and not any(
+                remote_archive_root_for_path(getattr(self, "remote_archive_sources", {}), entry.path)
+                for entry in selected
+            )
+        )
         self.download_selected_button.setEnabled(available)
         self.web_manage_button.setEnabled(
             available and self.active_account_kind == "web"

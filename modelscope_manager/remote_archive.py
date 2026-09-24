@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass
@@ -20,6 +21,42 @@ class ArchiveProbeResult:
     fetched_bytes: int
     total_bytes: int
     message: str = ""
+
+
+@dataclass(frozen=True)
+class ArchiveMember:
+    path: str
+    size: int = 0
+    is_dir: bool = False
+
+
+def parse_archive_listing(listing: str) -> list[ArchiveMember]:
+    """Convert 7-Zip ``-slt`` output into safe relative archive members."""
+    members: dict[str, ArchiveMember] = {}
+    for block in re.split(r"(?m)(?=^Path = )", listing):
+        fields: dict[str, str] = {}
+        for line in block.splitlines():
+            if " = " in line:
+                key, value = line.split(" = ", 1)
+                fields[key.strip()] = value.strip()
+        raw_path = fields.get("Path", "").replace("\\", "/").strip()
+        if not raw_path or raw_path.startswith("/"):
+            continue
+        parts = [part for part in raw_path.split("/") if part not in {"", "."}]
+        if not parts or ".." in parts or ":" in parts[0]:
+            continue
+        path = "/".join(parts)
+        folder = (
+            fields.get("Folder") == "+"
+            or raw_path.endswith("/")
+            or fields.get("Attributes", "").lstrip().startswith("D")
+        )
+        try:
+            size = max(0, int(fields.get("Size", "0")))
+        except ValueError:
+            size = 0
+        members[path] = ArchiveMember(path, size, folder)
+    return list(members.values())
 
 
 def _fetch_range(url: str, headers: dict[str, str], start: int, end: int) -> bytes:

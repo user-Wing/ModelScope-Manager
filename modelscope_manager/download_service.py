@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
@@ -29,6 +30,10 @@ class DownloadSpec:
     repo_type: str = ""
     repo_id: str = ""
     conflict_mode: str = "resume"
+    history_group_id: str = ""
+    history_root: str = ""
+    history_root_local: str = ""
+    history_root_is_dir: bool = False
 
 
 @dataclass(frozen=True)
@@ -128,11 +133,13 @@ class Aria2DownloadRunner:
         token: str,
         tuning: Aria2Tuning | None = None,
         download_limit_supplier: Callable[[], int] | None = None,
+        state_dir: Path | None = None,
     ):
         self.executable = executable.resolve()
         self.token = token
         self.tuning = (tuning or Aria2Tuning()).validated()
         self.download_limit_supplier = download_limit_supplier or (lambda: 0)
+        self.state_dir = state_dir.resolve() if state_dir is not None else None
         self._process: subprocess.Popen | None = None
         self._lock = threading.Lock()
         self._paused = False
@@ -179,7 +186,7 @@ class Aria2DownloadRunner:
             return True
 
     def stop(self) -> bool:
-        """Stop aria2-next while retaining downloaded bytes and .aria2 control files."""
+        """Stop aria2-next while retaining downloaded bytes and native state."""
         with self._lock:
             process = self._process
             if process is None or process.poll() is not None:
@@ -250,6 +257,8 @@ class Aria2DownloadRunner:
 
         process: subprocess.Popen | None = None
         try:
+            if self.state_dir is not None:
+                self.state_dir.mkdir(parents=True, exist_ok=True)
             self._rpc_port = self._available_port()
             self._rpc_secret = uuid.uuid4().hex
             self._current_specs = list(specs)
@@ -274,9 +283,8 @@ class Aria2DownloadRunner:
             self._enqueue_specs(specs)
             self._apply_download_limit(force=True)
             total = max(1, sum(max(0, spec.size) for spec in specs))
-            # Capture aria2's restored .aria2 breakpoint before receiving new
-            # bytes.  The UI can then use it as a statistics baseline instead
-            # of counting old partial data again after a restart.
+            # Capture aria2-next's restored native breakpoint before receiving
+            # new bytes so the UI does not count old partial data again.
             initial_completed, initial_total, _speed, initial_items = self._aria2_snapshot()
             if initial_completed >= 0:
                 if initial_total > 0:
@@ -344,6 +352,31 @@ class Aria2DownloadRunner:
         spec.local_path.unlink(missing_ok=True)
         Path(str(spec.local_path) + ".aria2").unlink(missing_ok=True)
 
+    def _native_state_progress(self, spec: DownloadSpec) -> tuple[int, int] | None:
+        """Read aria2-next 2.8 stream state before its process owns the DB."""
+        if self.state_dir is None:
+            return None
+        database = self.state_dir / "stream" / "state.db"
+        if not database.is_file():
+            return None
+        expected = os.path.normcase(os.path.abspath(spec.local_path))
+        try:
+            connection = sqlite3.connect(
+                f"file:{database.as_posix()}?mode=ro", uri=True, timeout=1,
+            )
+            try:
+                rows = connection.execute(
+                    "SELECT path, completed_length, total_length FROM downloads"
+                ).fetchall()
+            finally:
+                connection.close()
+        except (OSError, sqlite3.Error):
+            return None
+        for raw_path, completed, total in rows:
+            if os.path.normcase(os.path.abspath(str(raw_path))) == expected:
+                return max(0, int(completed)), max(0, int(total))
+        return None
+
     def _prepare_existing(
         self, specs: list[DownloadSpec], callback: ItemCallback,
     ) -> tuple[list[DownloadSpec], int]:
@@ -351,16 +384,31 @@ class Aria2DownloadRunner:
         pending: list[DownloadSpec] = []
         verified = 0
         for spec in specs:
+            legacy_control = Path(str(spec.local_path) + ".aria2")
             if spec.conflict_mode == "overwrite":
                 self._discard_local_state(spec)
                 pending.append(spec)
                 continue
             if not spec.local_path.is_file():
+                legacy_control.unlink(missing_ok=True)
                 pending.append(spec)
                 continue
             try:
                 local_size = spec.local_path.stat().st_size
             except OSError:
+                pending.append(spec)
+                continue
+            native_progress = self._native_state_progress(spec)
+            if native_progress is not None:
+                legacy_control.unlink(missing_ok=True)
+                completed, _total = native_progress
+                callback(
+                    spec,
+                    "waiting",
+                    min(completed, spec.size) if spec.size > 0 else completed,
+                    spec.size,
+                    "发现 aria2-next 原生断点，尝试恢复",
+                )
                 pending.append(spec)
                 continue
             if spec.size > 0 and local_size == spec.size and spec.sha256:
@@ -373,7 +421,7 @@ class Aria2DownloadRunner:
                         completed += len(chunk)
                         callback(spec, "verifying", completed, spec.size, "正在校验已有文件")
                 if digest.hexdigest().casefold() == spec.sha256.casefold():
-                    Path(str(spec.local_path) + ".aria2").unlink(missing_ok=True)
+                    legacy_control.unlink(missing_ok=True)
                     callback(spec, "completed", spec.size, spec.size, "本地文件校验通过，已跳过下载")
                     verified += 1
                     continue
@@ -385,6 +433,12 @@ class Aria2DownloadRunner:
                 # accept it as already complete.
                 self._discard_local_state(spec)
                 callback(spec, "waiting", 0, spec.size, "无法校验已有文件，将重新下载")
+            elif legacy_control.is_file():
+                # aria2-next 2.8 no longer imports adjacent .aria2 control
+                # files. A segmented legacy payload may contain sparse holes,
+                # so treating its length as a contiguous prefix is unsafe.
+                self._discard_local_state(spec)
+                callback(spec, "waiting", 0, spec.size, "旧版断点格式不兼容，将重新下载")
             else:
                 callback(spec, "waiting", local_size, spec.size, "发现本地断点，尝试恢复")
             pending.append(spec)
@@ -396,15 +450,14 @@ class Aria2DownloadRunner:
             "dir": str(spec.local_path.parent),
             "out": spec.local_path.name,
             "continue": "true",
-            "always-resume": "true",
-            "allow-overwrite": "true",
+            "allow-overwrite": "false",
             "auto-file-renaming": "false",
             "file-allocation": "none",
             # aria2's checksum phase does not expose byte progress.  Integrity is
             # checked below in Python so the UI can show a real verification %.
             "check-integrity": "false",
-            "split": str(segments),
-            "max-connection-per-server": str(segments),
+            "piece-length": "1M",
+            "stream-max-connections": str(segments),
             "pause": "true",
         }
         token = spec.token or self.token
@@ -430,15 +483,13 @@ class Aria2DownloadRunner:
         command = [
             str(self.executable),
             "--continue=true",
-            "--always-resume=true",
-            "--allow-overwrite=true",
+            "--allow-overwrite=false",
             "--auto-file-renaming=false",
             "--file-allocation=none",
             "--check-integrity=false",
             f"--max-concurrent-downloads={concurrent}",
-            "--max-connection-per-server=1",
-            "--split=1",
-            "--min-split-size=1M",
+            "--stream-max-connections=1",
+            "--piece-length=1M",
             "--max-tries=5",
             "--retry-wait=3",
             "--connect-timeout=10",
@@ -452,6 +503,8 @@ class Aria2DownloadRunner:
             f"--rpc-listen-port={self._rpc_port}",
             f"--rpc-secret={self._rpc_secret}",
         ]
+        if self.state_dir is not None:
+            command.append(f"--state-dir={self.state_dir}")
         initial_limit = max(0, int(self.download_limit_supplier()))
         if initial_limit:
             command.append(f"--max-overall-download-limit={initial_limit}")

@@ -21,9 +21,11 @@ IMAGE_CACHE_DIR = CONFIG_DIR / "image_cache"
 THUMBNAIL_CACHE_DIR = CONFIG_DIR / "thumbnails"
 PLAYER_DOWNLOAD_DIR = CONFIG_DIR / "player_download"
 PLUGIN_DOWNLOAD_DIR = CONFIG_DIR / "plugin_download"
+ARIA2_STATE_DIR = CONFIG_DIR / "aria2_state"
 POTPLAYER_DIR = CONFIG_DIR / "players" / "potplayer"
 EMBEDDED_TOOLS_DIR = APP_DIR / "embedded-tools"
 FFMPEG_DIR = EMBEDDED_TOOLS_DIR / "ffmpeg"
+RCLONE_DIR = EMBEDDED_TOOLS_DIR / "rclone"
 SEVEN_ZIP_ZSTD_EXE = EMBEDDED_TOOLS_DIR / "7zip-zstd" / "7z.exe"
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import re
+import shlex
 import shutil
 import sqlite3
 import time
@@ -80,22 +81,18 @@ def classify_file(path: str, is_dir: bool = False) -> tuple[str, str]:
     return extension, "other"
 
 
-def everything_search_match(path: str, is_dir: bool, query: str) -> bool:
-    """Match every space-separated term against a path, with optional field prefixes."""
-    normalized_path = path.replace("\\", "/").casefold()
-    name = normalized_path.rsplit("/", 1)[-1]
-    extension, file_type = classify_file(normalized_path, is_dir)
-    fields = {
-        "path": normalized_path,
-        "name": name,
-        "ext": extension.lstrip("."),
-        "type": file_type,
-    }
-    terms = [left or right for left, right in re.findall(r'"([^"]+)"|(\S+)', query.casefold())]
+def field_search_match(fields: dict[str, object], query: str) -> bool:
+    """Match AND-separated Everything-style terms against named text fields."""
+    normalized = {str(key).casefold(): str(value or "").casefold() for key, value in fields.items()}
+    try:
+        terms = shlex.split(query.casefold())
+    except ValueError:
+        terms = [left or right for left, right in re.findall(r'"([^"]+)"|(\S+)', query.casefold())]
+    combined = " ".join(normalized.values())
     for term in terms:
         field, separator, pattern = term.partition(":")
-        scoped = bool(separator and field in fields)
-        target = fields[field] if scoped else normalized_path
+        scoped = bool(separator and field in normalized)
+        target = normalized[field] if scoped else combined
         pattern = pattern if scoped else term
         if not pattern:
             continue
@@ -105,6 +102,19 @@ def everything_search_match(path: str, is_dir: bool, query: str) -> bool:
         elif pattern not in target:
             return False
     return True
+
+
+def everything_search_match(path: str, is_dir: bool, query: str) -> bool:
+    """Match every space-separated term against a path, with optional field prefixes."""
+    normalized_path = path.replace("\\", "/")
+    name = normalized_path.rsplit("/", 1)[-1]
+    extension, file_type = classify_file(normalized_path, is_dir)
+    return field_search_match({
+        "path": normalized_path,
+        "name": name,
+        "ext": extension.lstrip("."),
+        "type": file_type,
+    }, query)
 
 
 def initialize_database(path: Path, legacy_folder_index: Path | None = None) -> None:
@@ -224,7 +234,14 @@ def initialize_database(path: Path, legacy_folder_index: Path | None = None) -> 
                 success INTEGER NOT NULL,
                 message TEXT NOT NULL DEFAULT '',
                 started_at INTEGER NOT NULL,
-                completed_at INTEGER NOT NULL
+                completed_at INTEGER NOT NULL,
+                account_id TEXT NOT NULL DEFAULT '',
+                repo_type TEXT NOT NULL DEFAULT '',
+                repo_id TEXT NOT NULL DEFAULT '',
+                group_id TEXT NOT NULL DEFAULT '',
+                root_source TEXT NOT NULL DEFAULT '',
+                root_destination TEXT NOT NULL DEFAULT '',
+                root_is_dir INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS transfer_history_completed ON transfer_history(completed_at DESC);
             CREATE TABLE IF NOT EXISTS tags (
@@ -255,6 +272,43 @@ def initialize_database(path: Path, legacy_folder_index: Path | None = None) -> 
         )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS backup_jobs_attempt ON backup_jobs(enabled, last_attempt, last_success)"
+        )
+        history_columns = {str(row[1]) for row in connection.execute("PRAGMA table_info(transfer_history)")}
+        history_defaults = {
+            "account_id": "TEXT NOT NULL DEFAULT ''",
+            "repo_type": "TEXT NOT NULL DEFAULT ''",
+            "repo_id": "TEXT NOT NULL DEFAULT ''",
+            "group_id": "TEXT NOT NULL DEFAULT ''",
+            "root_source": "TEXT NOT NULL DEFAULT ''",
+            "root_destination": "TEXT NOT NULL DEFAULT ''",
+            "root_is_dir": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for column, declaration in history_defaults.items():
+            if column not in history_columns:
+                connection.execute(f"ALTER TABLE transfer_history ADD COLUMN {column} {declaration}")
+        folder_rows = connection.execute(
+            """SELECT repositories.account_id, folder_sizes.repo_type, folder_sizes.repo_id,
+                      folder_sizes.folder_path, folder_sizes.total_size, folder_sizes.indexed_at
+               FROM folder_sizes
+               JOIN repositories
+                 ON repositories.repo_type=folder_sizes.repo_type
+                AND repositories.repo_id=folder_sizes.repo_id
+               WHERE folder_sizes.folder_path<>''
+                 AND ((folder_sizes.public=1 AND repositories.account_id='__public__')
+                   OR (folder_sizes.public=0 AND repositories.account_id<>'__public__'))"""
+        ).fetchall()
+        connection.executemany(
+            """INSERT INTO entries
+               (account_id, repo_type, repo_id, path, name, extension, file_type,
+                size, sha256, is_dir, indexed_at)
+               VALUES (?, ?, ?, ?, ?, '', 'folder', ?, '', 1, ?)
+               ON CONFLICT(account_id, repo_type, repo_id, path)
+               DO UPDATE SET file_type='folder', size=excluded.size, is_dir=1""",
+            [
+                (account_id, repo_type, repo_id, folder_path,
+                 PurePosixPath(str(folder_path)).name, int(total_size), int(indexed_at))
+                for account_id, repo_type, repo_id, folder_path, total_size, indexed_at in folder_rows
+            ],
         )
         connection.execute(
             """INSERT OR IGNORE INTO web_accounts
@@ -659,13 +713,24 @@ class AccountStore:
 
     def cache_entries(self, account_id: str, repo, entries) -> None:
         now = int(time.time())
-        rows = []
+        normalized_entries: dict[str, object] = {}
+        folder_sizes: dict[str, int] = {}
         for entry in entries:
             normalized = str(entry.path).replace("\\", "/").strip("/")
             if not normalized:
                 continue
+            normalized_entries[normalized] = entry
+            if entry.is_dir:
+                folder_sizes.setdefault(normalized, 0)
+                continue
+            parent = PurePosixPath(normalized).parent
+            while str(parent) not in {"", "."}:
+                folder_sizes[str(parent)] = folder_sizes.get(str(parent), 0) + max(0, int(entry.size))
+                parent = parent.parent
+        rows_by_path: dict[str, tuple] = {}
+        for normalized, entry in normalized_entries.items():
             extension, file_type = classify_file(normalized, bool(entry.is_dir))
-            rows.append((
+            rows_by_path[normalized] = (
                 account_id,
                 repo.repo_type,
                 repo.repo_id,
@@ -677,7 +742,18 @@ class AccountStore:
                 str(entry.sha256 or ""),
                 int(bool(entry.is_dir)),
                 now,
-            ))
+            )
+        for folder, size in folder_sizes.items():
+            if folder in rows_by_path:
+                row = rows_by_path[folder]
+                if row[9]:
+                    rows_by_path[folder] = (*row[:7], size, row[8], row[9], row[10])
+                continue
+            rows_by_path[folder] = (
+                account_id, repo.repo_type, repo.repo_id, folder,
+                PurePosixPath(folder).name, "", "folder", size, "", 1, now,
+            )
+        rows = list(rows_by_path.values())
         connection = self._connect()
         try:
             connection.execute(
@@ -727,7 +803,7 @@ class AccountStore:
         tag_name: str | None = None,
         limit: int | None = None,
     ) -> list[IndexedEntry]:
-        clauses = ["is_dir=0"]
+        clauses: list[str] = []
         values: list[object] = []
         if file_type != "all":
             clauses.append("file_type=?")
@@ -754,8 +830,9 @@ class AccountStore:
             values.append(tag_name)
         connection = self._connect()
         try:
+            where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
             rows = connection.execute(
-                f"SELECT * FROM entries WHERE {' AND '.join(clauses)} "
+                f"SELECT * FROM entries{where} "
                 "ORDER BY name COLLATE NOCASE, repo_id COLLATE NOCASE, path COLLATE NOCASE",
                 values,
             ).fetchall()

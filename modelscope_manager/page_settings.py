@@ -27,7 +27,17 @@ class SettingsPageMixin:
         settings_layout = QVBoxLayout(settings_content)
         settings_layout.setContentsMargins(28, 24, 28, 28)
         settings_layout.setSpacing(18)
-        settings_layout.addWidget(QLabel("设置", objectName="title"))
+        settings_title_row = QHBoxLayout()
+        settings_title_row.addWidget(QLabel("设置", objectName="title"))
+        settings_title_row.addStretch()
+        self.settings_search_edit = QLineEdit()
+        self.settings_search_edit.setClearButtonEnabled(True)
+        self.settings_search_edit.setMinimumWidth(380)
+        self.settings_search_edit.setPlaceholderText("搜索设置文字；空格分隔多个条件")
+        settings_title_row.addWidget(self.settings_search_edit)
+        settings_layout.addLayout(settings_title_row)
+        self.settings_search_result = QLabel("输入文字可筛选并显示完整设置栏。", objectName="subtitle")
+        settings_layout.addWidget(self.settings_search_result)
         settings_notice_row = QHBoxLayout()
         self.disable_settings_wheel = FluentSwitchButton()
         self.disable_settings_wheel.setChecked(True)
@@ -200,7 +210,7 @@ class SettingsPageMixin:
         plugin_layout.setContentsMargins(20, 18, 20, 20)
         plugin_layout.addWidget(QLabel("插件下载", objectName="panelTitle"))
         plugin_layout.addWidget(QLabel("插件通过内置下载队列获取、校验后解压到软件目录。", objectName="subtitle"))
-        self.plugin_table = QTableWidget(2, 4)
+        self.plugin_table = QTableWidget(4, 4)
         self.plugin_table.setHorizontalHeaderLabels(["插件", "用途", "状态", "操作"])
         self.plugin_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.plugin_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
@@ -211,7 +221,7 @@ class SettingsPageMixin:
         self.plugin_table.setColumnWidth(0, 130)
         self.plugin_table.setColumnWidth(1, 260)
         self.plugin_table.setColumnWidth(2, 160)
-        self.plugin_table.setMinimumHeight(145)
+        self.plugin_table.setMinimumHeight(240)
         self.plugin_table.setItem(0, 0, QTableWidgetItem("PotPlayer"))
         self.plugin_table.setItem(0, 1, QTableWidgetItem("本地视频 / 图片播放"))
         self.builtin_player_status = QLabel("PotPlayer：正在检查", objectName="subtitle")
@@ -240,6 +250,27 @@ class SettingsPageMixin:
         self.ffmpeg_folder_button.clicked.connect(self.open_ffmpeg_folder)
         ffmpeg_actions_layout.addWidget(self.ffmpeg_folder_button)
         self.plugin_table.setCellWidget(1, 3, ffmpeg_actions)
+        self.plugin_table.setItem(2, 0, QTableWidgetItem("rclone"))
+        self.plugin_table.setItem(2, 1, QTableWidgetItem("用户态固定磁盘挂载"))
+        self.rclone_status = QLabel("rclone：正在检查", objectName="subtitle")
+        self.plugin_table.setCellWidget(2, 2, self.rclone_status)
+        rclone_actions = QWidget()
+        rclone_actions_layout = QHBoxLayout(rclone_actions)
+        rclone_actions_layout.setContentsMargins(0, 0, 0, 0)
+        self.rclone_install_button = QPushButton("下载并安装", objectName="primary")
+        self.rclone_install_button.clicked.connect(self.install_rclone_from_modelscope)
+        rclone_actions_layout.addWidget(self.rclone_install_button)
+        self.rclone_folder_button = QPushButton("打开目录")
+        self.rclone_folder_button.clicked.connect(self.open_rclone_folder)
+        rclone_actions_layout.addWidget(self.rclone_folder_button)
+        self.plugin_table.setCellWidget(2, 3, rclone_actions)
+        self.plugin_table.setItem(3, 0, QTableWidgetItem("WinFsp"))
+        self.plugin_table.setItem(3, 1, QTableWidgetItem("rclone 的 Windows 文件系统运行时"))
+        self.winfsp_status = QLabel("WinFsp：正在检查", objectName="subtitle")
+        self.plugin_table.setCellWidget(3, 2, self.winfsp_status)
+        self.winfsp_install_button = QPushButton("下载并安装", objectName="primary")
+        self.winfsp_install_button.clicked.connect(self.install_winfsp_from_modelscope)
+        self.plugin_table.setCellWidget(3, 3, self.winfsp_install_button)
         plugin_layout.addWidget(self.plugin_table)
 
         aria_card = QFrame(objectName="card")
@@ -501,7 +532,7 @@ class SettingsPageMixin:
         self.skin_bottom_note_edit.editingFinished.connect(self._skin_notes_changed)
         note_grid.addWidget(self.skin_bottom_note_edit, 1, 1)
         theme_layout.addLayout(note_grid)
-        theme_layout.addWidget(QLabel("通配符：[US] [DS] [AU] [AD] [CU] [CD] [VER] [CPU] [RAM] [RT]；使用 | 分隔状态项。", objectName="subtitle"))
+        theme_layout.addWidget(QLabel("通配符：[US] [DS] [AU] [AD] [CU] [CD] [VER] [CPU] [RAM] [RT] [AUTH]；使用 | 分隔状态项。", objectName="subtitle"))
 
         self.gpu_acceleration_checkbox = FluentSwitchButton()
         self.gpu_acceleration_checkbox.toggled.connect(self._graphics_settings_changed)
@@ -531,7 +562,7 @@ class SettingsPageMixin:
         index_layout.addWidget(QLabel("索引和预览", objectName="panelTitle"))
         index_layout.addWidget(QLabel("索引更新", objectName="section"))
         index_layout.addWidget(QLabel(
-            "启动时完整更新一次；日常修改会等到空闲或程序进入后台后再更新。",
+            "启动和后台间隔只检查 master commit；仅变化的仓库会重新读取文件索引。",
             objectName="subtitle",
         ))
         index_row = QHBoxLayout()
@@ -619,14 +650,14 @@ class SettingsPageMixin:
         alist_layout = QVBoxLayout(alist_card)
         alist_layout.setContentsMargins(20, 18, 20, 20)
         alist_layout.addWidget(QLabel("WebDAV 设置", objectName="section"))
-        alist_layout.addWidget(QLabel("AList V3 挂载", objectName="section"))
-        alist_warning = QLabel("使用 WebDAV 网关。受到 ModelScope 官方 API 限制，不支持删除、重命名、移动和复制操作。", objectName="subtitle")
+        alist_layout.addWidget(QLabel("AList V3 直链挂载", objectName="section"))
+        alist_warning = QLabel("AList V3 接口只读并直接返回 ModelScope 上游链接；WebDAV 继续用于 Windows 挂载。受到官方 API 限制，不支持删除、重命名、移动和复制操作。", objectName="subtitle")
         alist_warning.setWordWrap(True)
         alist_layout.addWidget(alist_warning)
         alist_grid = QGridLayout()
         alist_grid.addWidget(QLabel("配置方式"), 0, 0)
         self.alist_protocol_combo = CleanComboBox()
-        self.alist_protocol_combo.addItem("WebDAV", userData="webdav")
+        self.alist_protocol_combo.addItem("AList V3（直链）", userData="alist_v3")
         alist_grid.addWidget(self.alist_protocol_combo, 0, 1)
         alist_grid.addWidget(QLabel("监听范围"), 1, 0)
         self.alist_host_combo = CleanComboBox()
@@ -655,10 +686,11 @@ class SettingsPageMixin:
         )
         alist_grid.addWidget(self.alist_show_password, 5, 1)
         alist_layout.addLayout(alist_grid)
-        self.alist_url_label = QLabel("WebDAV 地址：--", objectName="pathPill")
+        self.alist_url_label = QLabel("AList V3 地址：--", objectName="pathPill")
         self.alist_url_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.alist_url_label.setWordWrap(True)
         alist_layout.addWidget(self.alist_url_label)
-        alist_help = QLabel("AList 后台添加存储：驱动选择 WebDAV，厂商选择“其他”，地址填写上方 URL；挂载全部内容时根文件夹路径填写 / 或留空，只挂载子目录时可填写 /models、/datasets 或 /public。若 AList 在 Docker 中，可使用 host.docker.internal。其他设备连接时必须选择“局域网 / Docker”监听；若仍然连接超时，请在 Windows Defender 防火墙中允许本程序。", objectName="subtitle")
+        alist_help = QLabel("AList 后台添加存储：驱动必须选择 AList V3，地址填写上方 AList V3 地址，用户名和密码填写本页配置；根路径可用 /，也可填写 /models、/datasets、/public 或自定义映射名。不要选择 WebDAV 驱动：AList 的该驱动固定代理文件流量。Docker 可将地址主机名改为 host.docker.internal。局域网监听仅建议在受信网络使用。", objectName="subtitle")
         alist_help.setWordWrap(True)
         alist_layout.addWidget(alist_help)
         alist_actions = QHBoxLayout()
@@ -675,13 +707,13 @@ class SettingsPageMixin:
         alist_layout.addLayout(alist_actions)
         alist_layout.addWidget(QLabel("Windows 多盘符挂载", objectName="section"))
         alist_layout.addWidget(QLabel(
-            "每个盘符可独立挂载 /dav 或已在“WebDAV 映射”页面建立的挂载点。挂载操作会请求管理员权限。",
+            "每个盘符可独立挂载 /dav 或已建立的挂载点。勾选“模拟本地磁盘”后使用 rclone + WinFsp 用户态挂载；不勾选时使用管理员 WebDAV 挂载。",
             objectName="subtitle",
         ))
-        self.webdav_local_mounts: list[dict[str, str]] = []
-        self.webdav_drive_table = QTableWidget(0, 5)
+        self.webdav_local_mounts: list[dict[str, object]] = []
+        self.webdav_drive_table = QTableWidget(0, 6)
         self.webdav_drive_table.setHorizontalHeaderLabels([
-            "盘符", "挂载点", "挂载情况", "管理员身份挂载", "卸载",
+            "盘符", "挂载点", "模拟本地磁盘", "挂载情况", "管理员身份挂载", "卸载",
         ])
         drive_header = self.webdav_drive_table.horizontalHeader()
         drive_header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
@@ -689,6 +721,7 @@ class SettingsPageMixin:
         drive_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
         drive_header.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         drive_header.setSectionResizeMode(4, QHeaderView.ResizeMode.ResizeToContents)
+        drive_header.setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
         drive_header.setMinimumSectionSize(70)
         self.webdav_drive_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.webdav_drive_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -789,15 +822,16 @@ class SettingsPageMixin:
             ("账号设置", FIF.PEOPLE, "ModelScope 账户", "Token 与网页登录信息使用设备绑定加密保存", token_card),
             ("下载设置", FIF.DOWNLOAD, "下载与传输", "默认目录、aria2-next 分段、SDK 上传队列和共享限速", download_card),
             ("播放设置", FIF.PLAY, "媒体播放器", "默认 PotPlayer 开关与第三方播放器", player_card),
-            ("插件下载", FIF.DOWNLOAD, "可选插件", "下载并安装 PotPlayer、FFmpeg 等可选组件", plugin_card),
+            ("插件下载", FIF.DOWNLOAD, "可选插件", "下载并安装 PotPlayer、FFmpeg、rclone 和 WinFsp", plugin_card),
             ("索引和预览", FIF.SEARCH, "索引与预览", "后台索引、缩略图和复制阈值", index_card),
             ("资源监控", FIF.SPEED_HIGH, "CPU、内存与显存", "本进程实时占用与后台自动内存回收", resource_card),
         )
-        settings_layout.addWidget(basic_group)
-        settings_layout.addWidget(appearance_group)
-        settings_layout.addWidget(theme_group)
-        settings_layout.addWidget(settings_transfer_group)
-        settings_layout.addWidget(integration_group)
+        self.settings_search_groups = [
+            basic_group, appearance_group, theme_group,
+            settings_transfer_group, integration_group,
+        ]
+        for group in self.settings_search_groups:
+            settings_layout.addWidget(group)
         for group_title, icon, title, description, panel in panel_specs:
             for label in panel.findChildren(QLabel, options=Qt.FindChildOption.FindDirectChildrenOnly):
                 if label.objectName() == "panelTitle":
@@ -806,6 +840,7 @@ class SettingsPageMixin:
             group = SettingCardGroup(group_title, settings_content)
             group.addSettingCard(PanelSettingCard(icon, title, description, panel, group))
             settings_layout.addWidget(group)
+            self.settings_search_groups.append(group)
         self.alist_port_label.hide()
         webdav_group = SettingCardGroup("WebDAV 设置", settings_content)
         webdav_group.addSettingCards((
@@ -819,6 +854,7 @@ class SettingsPageMixin:
             ),
         ))
         settings_layout.insertWidget(settings_layout.count() - 1, webdav_group)
+        self.settings_search_groups.append(webdav_group)
 
         experimental_panel = QFrame()
         experimental_layout = QVBoxLayout(experimental_panel)
@@ -854,8 +890,32 @@ class SettingsPageMixin:
             experimental_group,
         ))
         settings_layout.addWidget(experimental_group)
+        self.settings_search_groups.append(experimental_group)
         settings_layout.addStretch()
         settings_scroll.setWidget(settings_content)
         settings_page_layout.addWidget(settings_scroll)
+        self.settings_search_edit.textChanged.connect(self._filter_settings)
 
         return settings_page
+
+    def _filter_settings(self, query: str = "") -> None:
+        terms = [value.casefold() for value in query.split() if value]
+        shown = 0
+        for group in getattr(self, "settings_search_groups", []):
+            fragments = []
+            for label in group.findChildren(QLabel):
+                fragments.append(label.text())
+            for widget in group.findChildren(QWidget):
+                if isinstance(widget, (QPushButton, QCheckBox)):
+                    fragments.append(widget.text())
+            for combo in group.findChildren(QComboBox):
+                fragments.extend(combo.itemText(index) for index in range(combo.count()))
+            text = " ".join(fragments).casefold()
+            matched = all(term in text for term in terms)
+            group.setVisible(matched)
+            shown += int(matched)
+        if hasattr(self, "settings_search_result"):
+            self.settings_search_result.setText(
+                self._tf("找到 {count} 个设置栏；匹配时显示完整设置栏。", count=shown)
+                if terms else self._t("输入文字可筛选并显示完整设置栏。")
+            )

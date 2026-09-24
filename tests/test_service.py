@@ -174,7 +174,10 @@ class RepositoryTests(unittest.TestCase):
         entries = service.list_entries(Repository("alice/data", "dataset"))
         self.assertEqual(
             entries,
-            [RemoteEntry("folder", 0, "", True), RemoteEntry("folder/a.bin", 7, "abc", False)],
+            [
+                RemoteEntry("folder", 0, "", True, storage="Directory"),
+                RemoteEntry("folder/a.bin", 7, "abc", False, storage="Git"),
+            ],
         )
 
 

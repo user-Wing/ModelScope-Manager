@@ -26,6 +26,7 @@ from modelscope_manager.app import (
     thumbnail_batch_policy,
 )
 from modelscope_manager.fluent_ui import ControlSettingCard, PanelSettingCard
+from modelscope_manager.app_helpers import local_paths_summary, remote_entries_summary
 from modelscope_manager.download_service import DownloadSpec
 from modelscope_manager.service import RemoteEntry, Repository
 
@@ -110,11 +111,12 @@ class AppHelperTests(unittest.TestCase):
         harness.backup_sync_job_paths = {}
         harness.backup_jobs = []
         harness.potplayer_install_archive = None
+        harness._save_transfer_queues = lambda: None
 
         harness._download_item_update(r"c:\downloads\file.bin", "downloading", 25, 100, "下载中")
 
         self.assertEqual(harness.download_states[str(canonical)], "downloading")
-        self.assertEqual(harness.download_table.item(0, 2).text(), "25% · 下载中")
+        self.assertEqual(harness.download_table.item(0, 2).text(), "25%-下载")
 
     def test_repository_visibility_accepts_modelscope_numeric_public_value(self):
         self.assertTrue(repository_is_public(Repository("alice/public", "dataset", "5"), "token"))
@@ -305,6 +307,24 @@ class AppHelperTests(unittest.TestCase):
 
             self.assertEqual(local_paths_size([standalone, folder]), 10)
             self.assertEqual(local_paths_size([folder, nested]), 6)
+
+    def test_operation_summaries_count_unique_files_and_bytes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            folder = root / "folder"
+            folder.mkdir()
+            (folder / "a.bin").write_bytes(b"123")
+            nested = folder / "nested"
+            nested.mkdir()
+            (nested / "b.bin").write_bytes(b"4567")
+            self.assertEqual(local_paths_summary([folder, nested]), (1, 2, 7))
+
+        entries = [
+            RemoteEntry("folder", is_dir=True),
+            RemoteEntry("folder/a.bin", 3),
+            RemoteEntry("folder/nested/b.bin", 4),
+        ]
+        self.assertEqual(remote_entries_summary([entries[0]], entries), (1, 2, 7))
 
     def test_breadcrumb_levels_include_root_and_each_ancestor(self):
         self.assertEqual(

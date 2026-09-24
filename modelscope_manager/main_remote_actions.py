@@ -4,15 +4,15 @@ from __future__ import annotations
 
 from PySide6.QtCore import QProcess, QThread, QTimer, QUrl, Qt
 from PySide6.QtGui import QAction, QDesktopServices, QIcon
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QInputDialog, QListWidgetItem, QMenu, QMessageBox, QStyle, QTextEdit, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog, QListWidgetItem, QMenu, QMessageBox, QStyle, QTreeWidget, QTreeWidgetItem, QTreeWidgetItemIterator, QWidget
 from pathlib import Path
 from typing import Any, Callable, Iterable
 from urllib.parse import quote
-from .app_helpers import MEDIA_EXTENSIONS, PUBLIC_ACCOUNT_ID, format_size, local_paths_size, repository_file_url, repository_identity, repository_is_public
+from .app_helpers import MEDIA_EXTENSIONS, PUBLIC_ACCOUNT_ID, format_size, local_paths_summary, remote_entries_summary, repository_file_url, repository_identity, repository_is_public
 from .app_workers import CopyThread, DeleteThread, RelocateThread, TaskThread, UploadThread
 from .database import AccountRecord, IndexedEntry, classify_file, everything_search_match
 from .image_bed import IMAGE_EXTENSIONS
-from .remote_archive import SUPPORTED_REMOTE_ARCHIVES, probe_archive_listing
+from .remote_archive import SUPPORTED_REMOTE_ARCHIVES, parse_archive_listing, probe_archive_listing
 from .service import ModelScopeService, ModelScopeWebService, RemoteEntry, Repository, normalize_remote_path, parse_modelscope_repository_url, repository_directories
 from .storage import SEVEN_ZIP_ZSTD_EXE
 from .web_session import ModelScopeWebSession, delete_repository_file
@@ -116,6 +116,14 @@ class RemoteActionsMixin:
         entries: list[RemoteEntry],
         tag_account_id: str,
     ) -> None:
+        archive_root = self._remote_archive_root_for_path(entry.path)
+        if archive_root:
+            QMessageBox.information(
+                self,
+                self._t("压缩包只读目录"),
+                self._t("当前内容来自远程压缩包目录预览，不支持直接修改或下载内部成员。刷新仓库目录可恢复原压缩包文件。"),
+            )
+            return
         selected = self._context_selected_entries(tree, position, entry)
         multiple = len(selected) > 1
         menu = QMenu(self)
@@ -179,8 +187,7 @@ class RemoteActionsMixin:
             destination = entry.path if entry.is_dir else entry.path.rsplit("/", 1)[0] if "/" in entry.path else ""
             self._paste_remote_move(tag_account_id, service, repo, destination)
         elif chosen is download_action:
-            for value in selected:
-                self.add_remote_download(value, service, repo, entries)
+            self.add_remote_downloads(selected, service, repo, entries)
         elif archive_action is not None and chosen is archive_action:
             self._probe_remote_archive(entry, service, repo)
         elif builtin_action is not None and chosen is builtin_action:
@@ -190,6 +197,9 @@ class RemoteActionsMixin:
         elif chosen in tag_actions:
             tag = tag_actions[chosen]
             remove = tag in assigned_tags
+            operation = self._tf("移除标签：{tag}", tag=tag) if remove else self._tf("添加标签：{tag}", tag=tag)
+            if not self._confirm_large_tag_update(selected, entries, repo, operation):
+                return
             for value in selected:
                 tags = assigned_by_path[value.path]
                 if remove:
@@ -200,6 +210,10 @@ class RemoteActionsMixin:
         elif chosen is new_tag_action:
             name, accepted = QInputDialog.getText(self, "新建标签", "标签名称：")
             if accepted and name.strip():
+                if not self._confirm_large_tag_update(
+                    selected, entries, repo, self._tf("添加标签：{tag}", tag=name.strip()),
+                ):
+                    return
                 for value in selected:
                     self._save_entry_tags(
                         tag_account_id, repo, value.path,
@@ -213,38 +227,76 @@ class RemoteActionsMixin:
         elif chosen is rename_action:
             self._rename_remote_entry(tag_account_id, service, repo, entry, entries)
 
+    def _confirm_large_tag_update(
+        self, selected: list[RemoteEntry], entries: list[RemoteEntry],
+        repo: Repository, operation: str,
+    ) -> bool:
+        selected_count, file_count, total_size = remote_entries_summary(selected, entries)
+        if total_size <= self._copy_threshold_bytes():
+            return True
+        answer = QMessageBox.question(
+            self,
+            self._t("批量标签操作"),
+            self._tf(
+                "选中 {selected} 项，共 {files} 个文件，合计 {size}。\n"
+                "目标：{target}\n涉及仓库：{repo}\n\n是否继续？",
+                selected=selected_count, files=file_count, size=format_size(total_size),
+                target=operation, repo=repo.repo_id,
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
     def _probe_remote_archive(self, entry: RemoteEntry, service: ModelScopeService, repo: Repository) -> None:
+        if self.archive_probe_thread and self.archive_probe_thread.isRunning():
+            QMessageBox.information(self, self._t("正在读取压缩包"), self._t("请等待当前远程目录读取完成。"))
+            return
+
         def action():
             url = service.get_download_url(repo, entry.path)
             get_headers = getattr(service, "get_download_headers", None)
             headers = get_headers(repo, url) if get_headers else {}
             return probe_archive_listing(url, headers, entry.size, SEVEN_ZIP_ZSTD_EXE, entry.path)
 
+        self.repo_heading.setText(self._t("正在读取压缩包目录…"))
+        self._log(f"正在读取远程压缩包目录：{entry.path}")
         worker = TaskThread(action, self)
-        worker.failed.connect(lambda error: QMessageBox.warning(self, "远程压缩包读取失败", error))
+
+        def show_error(error: str) -> None:
+            self.repo_heading.setText(self._t("远程压缩包读取失败"))
+            QMessageBox.warning(self, self._t("远程压缩包读取失败"), error)
+
+        worker.failed.connect(show_error)
 
         def show_result(result):
             if not result.supported:
-                QMessageBox.warning(self, "不支持按需读取", result.message)
+                self.repo_heading.setText(self._t("远程压缩包读取失败"))
+                QMessageBox.warning(self, self._t("不支持按需读取"), result.message)
                 return
-            dialog = QDialog(self)
-            dialog.setWindowTitle(
-                f"远程压缩包目录 · 已读取 {format_size(result.fetched_bytes)} / {format_size(result.total_bytes)}"
+            members = parse_archive_listing(result.listing)
+            if not members:
+                self.repo_heading.setText(self._t("远程压缩包读取失败"))
+                QMessageBox.warning(self, self._t("远程压缩包读取失败"), self._t("压缩包目录为空或无法解析。"))
+                return
+            self._enter_remote_archive(entry, members)
+            message = self._tf(
+                "已进入 {archive} · {count} 项 · Range 读取 {fetched} / {total}",
+                archive=entry.path.rsplit("/", 1)[-1], count=len(members),
+                fetched=format_size(result.fetched_bytes), total=format_size(result.total_bytes),
             )
-            dialog.resize(820, 600)
-            layout = QVBoxLayout(dialog)
-            text = QTextEdit()
-            text.setReadOnly(True)
-            text.setPlainText(result.listing)
-            layout.addWidget(text)
-            detail = QLabel(result.message, objectName="subtitle")
-            detail.setWordWrap(True)
-            layout.addWidget(detail)
-            dialog.exec()
+            self.repo_heading.setText(message)
+            self._log(message)
 
         worker.succeeded.connect(show_result)
+        worker.finished.connect(lambda target=worker: self._archive_probe_finished(target))
         worker.finished.connect(worker.deleteLater)
+        self.archive_probe_thread = worker
         worker.start()
+
+    def _archive_probe_finished(self, worker: QThread) -> None:
+        if self.archive_probe_thread is worker:
+            self.archive_probe_thread = None
 
     def _show_paste_menu(
         self, view: QWidget, position, service: ModelScopeService, repo: Repository, destination: str,
@@ -299,13 +351,20 @@ class RemoteActionsMixin:
         if not paths:
             QMessageBox.information(self, self._t("删除"), self._t("文件夹中没有可删除的文件。"))
             return
+        selected_count, file_count, total_size = remote_entries_summary(selected, entries)
+        detail = ""
+        if total_size > self._copy_threshold_bytes():
+            detail = self._tf(
+                "\n\n摘要：选中 {selected} 项，共 {files} 个文件，合计 {size}；仓库：{repo}。",
+                selected=selected_count, files=file_count, size=format_size(total_size), repo=repo.repo_id,
+            )
         answer = QMessageBox.warning(
             self,
             self._t("确认删除"),
             self._tf(
                 "此操作不可逆，确定删除选中的 {selected} 项（共 {count} 个文件）？",
                 selected=len(selected), count=len(paths),
-            ),
+            ) + detail,
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -384,20 +443,24 @@ class RemoteActionsMixin:
         else:
             QMessageBox.information(self, self._t("删除完成"), self._tf("已删除 {count} 个文件，当前目录已刷新。", count=len(deleted)))
 
-    def _confirm_relocate_threshold(self, entry: RemoteEntry, entries: list[RemoteEntry], verb: str) -> bool:
-        if entry.is_dir:
-            total_size = sum(
-                value.size for value in entries
-                if not value.is_dir and value.path.startswith(entry.path.strip("/") + "/")
-            )
-        else:
-            total_size = entry.size
+    def _confirm_relocate_threshold(
+        self, selected: list[RemoteEntry], entries: list[RemoteEntry], verb: str,
+        source_repo: Repository, destination_repo: Repository, destination: str,
+    ) -> bool:
+        selected_count, file_count, total_size = remote_entries_summary(selected, entries)
         if total_size <= self._copy_threshold_bytes():
             return True
         answer = QMessageBox.question(
             self,
             f"{verb}较大资源",
-            f"当前文件/文件夹大小为 {format_size(total_size)}，超过下载阈值。是否先下载到临时目录再执行{verb}？",
+            self._tf(
+                "选中 {selected} 项，共 {files} 个文件，合计 {size}。\n"
+                "目标：{target}\n涉及仓库：{source} → {destination}\n\n"
+                "超过下载阈值，是否先下载到临时目录再执行{verb}？",
+                selected=selected_count, files=file_count, size=format_size(total_size),
+                target="/" + destination.strip("/"), source=source_repo.repo_id,
+                destination=destination_repo.repo_id, verb=verb,
+            ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -431,6 +494,10 @@ class RemoteActionsMixin:
             )
             return
         mappings: dict[str, str] = {}
+        if not self._confirm_relocate_threshold(
+            selected_items, source_entries, "移动", source_repo, destination_repo, destination_folder,
+        ):
+            return
         for selected in selected_items:
             target = normalize_remote_path(destination_folder, Path(selected.path).name)
             if source_repo == destination_repo and source_key == destination_key:
@@ -441,8 +508,6 @@ class RemoteActionsMixin:
                 if selected.is_dir and (destination_folder == source_path or destination_folder.startswith(source_path + "/")):
                     QMessageBox.warning(self, self._t("移动"), self._t("不能把文件夹移动到其自身或子目录中。"))
                     return
-            if not self._confirm_relocate_threshold(selected, source_entries, "移动"):
-                return
             mappings.update(self._relocate_mappings(selected, source_entries, target))
         self._start_relocate(
             source_key, source_service, source_repo, destination_key,
@@ -466,8 +531,6 @@ class RemoteActionsMixin:
         if new_name == current_name:
             QMessageBox.information(self, self._t("重命名"), self._t("新名称与原名称相同。"))
             return
-        if not self._confirm_relocate_threshold(entry, entries, "重命名"):
-            return
         upload_service = self._token_service_for_repo(repo)
         if upload_service is None:
             QMessageBox.information(
@@ -476,6 +539,8 @@ class RemoteActionsMixin:
             return
         parent = entry.path.rpartition("/")[0]
         target = normalize_remote_path(parent, new_name)
+        if not self._confirm_relocate_threshold([entry], entries, "重命名", repo, repo, target):
+            return
         mappings = self._relocate_mappings(entry, entries, target)
         self._start_relocate(
             account_key, service, repo, account_key, upload_service, repo, entries, mappings,
@@ -557,19 +622,18 @@ class RemoteActionsMixin:
                 self, self._t("需要 Token 账户"), self._t("请先添加可访问目标仓库的 Token 账户；上传不会使用网页登录接口。"),
             )
             return
-        total_size = 0
-        for selected in selected_items:
-            if selected.is_dir:
-                total_size += self.folder_index.update_folder(
-                    source_repo, selected.path, source_entries,
-                    repository_is_public(source_repo, source_service.token),
-                )
-            else:
-                total_size += selected.size
+        selected_count, file_count, total_size = remote_entries_summary(selected_items, source_entries)
         if total_size > self._copy_threshold_bytes():
             answer = QMessageBox.question(
                 self, "复制较大资源",
-                f"当前文件/文件夹大小为 {format_size(total_size)}，是否在后台下载以实施复制操作？",
+                self._tf(
+                    "选中 {selected} 项，共 {files} 个文件，合计 {size}。\n"
+                    "目标：/{target}\n涉及仓库：{source} → {destination}\n\n"
+                    "是否在后台下载以实施复制操作？",
+                    selected=selected_count, files=file_count, size=format_size(total_size),
+                    target=destination_folder.strip("/"), source=source_repo.repo_id,
+                    destination=destination_repo.repo_id,
+                ),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             )
             if answer != QMessageBox.StandardButton.Yes:
@@ -664,7 +728,7 @@ class RemoteActionsMixin:
         ):
             QMessageBox.information(self, self._t("传输进行中"), self._t("请在当前上传队列完成后再切换目标仓库。"))
             return
-        total_size = local_paths_size(raw_paths)
+        selected_count, file_count, total_size = local_paths_summary(raw_paths)
         added = self.add_paths(raw_paths, directory.path)
         if not added:
             return
@@ -678,6 +742,11 @@ class RemoteActionsMixin:
                     "上传内容总大小约为 {size}，已超过 {threshold} MB。是否跳转到传输列表监控？",
                     size=format_size(total_size),
                     threshold=self.drop_upload_threshold_mb.value(),
+                ) + self._tf(
+                    "\n\n摘要：选中 {selected} 项，共 {files} 个文件；"
+                    "目标：/{target}；仓库：{repo}。",
+                    selected=selected_count, files=file_count,
+                    target=directory.path.strip("/"), repo=self.selected_repo.repo_id,
                 ),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,

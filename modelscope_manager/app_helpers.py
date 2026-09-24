@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Iterable
 from urllib.parse import quote
 from .image_bed import IMAGE_EXTENSIONS
-from .service import Repository, normalize_remote_path
+from .service import RemoteEntry, Repository, normalize_remote_path
 
 
 MEDIA_EXTENSIONS = {
@@ -92,8 +92,8 @@ def format_size(value: int) -> str:
         amount /= 1024
     return "--"
 
-def local_paths_size(raw_paths: Iterable[str | Path]) -> int:
-    """Return the total byte size of unique dropped files and folder contents."""
+def local_paths_summary(raw_paths: Iterable[str | Path]) -> tuple[int, int, int]:
+    """Return selected item count, contained file count, and byte size."""
     candidates: list[Path] = []
     seen: set[str] = set()
     for raw in raw_paths:
@@ -113,7 +113,7 @@ def local_paths_size(raw_paths: Iterable[str | Path]) -> int:
             continue
         roots.append(path)
 
-    total = 0
+    total = file_count = 0
     for path in roots:
         files = path.rglob("*") if path.is_dir() else (path,)
         for file_path in files:
@@ -121,9 +121,33 @@ def local_paths_size(raw_paths: Iterable[str | Path]) -> int:
                 continue
             try:
                 total += max(0, file_path.stat().st_size)
+                file_count += 1
             except OSError:
                 continue
-    return total
+    return len(roots), file_count, total
+
+
+def local_paths_size(raw_paths: Iterable[str | Path]) -> int:
+    """Return the total byte size of unique dropped files and folder contents."""
+    return local_paths_summary(raw_paths)[2]
+
+
+def remote_entries_summary(
+    selected: Iterable[RemoteEntry], entries: Iterable[RemoteEntry],
+) -> tuple[int, int, int]:
+    """Return selected item count, unique contained file count, and byte size."""
+    selected = list(selected)
+    files = {entry.path: entry for entry in entries if not entry.is_dir}
+    chosen: dict[str, RemoteEntry] = {}
+    for entry in selected:
+        if entry.is_dir:
+            prefix = entry.path.strip("/")
+            for path, candidate in files.items():
+                if not prefix or path.startswith(prefix + "/"):
+                    chosen[path] = candidate
+        else:
+            chosen[entry.path] = entry
+    return len(selected), len(chosen), sum(max(0, int(entry.size)) for entry in chosen.values())
 
 def breadcrumb_levels(path: str, root_text: str = "根目录") -> list[tuple[str, str]]:
     parts = [part for part in path.replace("\\", "/").strip("/").split("/") if part]

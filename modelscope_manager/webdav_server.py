@@ -4,6 +4,8 @@ import base64
 import email.utils
 import html
 import hmac
+import hashlib
+import json
 import os
 import shutil
 import tempfile
@@ -31,6 +33,12 @@ from .service import (
 
 WEBDAV_MAX_CONCURRENT_UPLOADS = 2
 WEBDAV_MIN_FREE_BYTES = 512 * 1024**2
+WEBDAV_MAX_PROPFIND_BODY = 256 * 1024
+ALIST_MAX_JSON_BODY = 64 * 1024
+WEBDAV_MAX_PATH_LENGTH = 8192
+AUTH_FAILURE_WINDOW_SECONDS = 60
+AUTH_BLOCK_SECONDS = 60
+AUTH_MAX_FAILURES = 8
 
 
 @dataclass(frozen=True)
@@ -47,7 +55,7 @@ class DavNode:
 
 
 class ModelScopeWebDAV:
-    """Small WebDAV gateway intended for AList's generic WebDAV driver."""
+    """WebDAV gateway plus a read-only AList V3 compatible direct-link API."""
 
     def __init__(
         self,
@@ -78,6 +86,7 @@ class ModelScopeWebDAV:
         self._upload_slots = threading.BoundedSemaphore(WEBDAV_MAX_CONCURRENT_UPLOADS)
         self._upload_guard = threading.Lock()
         self._reserved_upload_bytes = 0
+        self._auth_failures: dict[str, tuple[float, int, float]] = {}
 
     def reserve_upload(self, length: int) -> str | None:
         """Reserve bounded local staging capacity for one authenticated PUT."""
@@ -103,6 +112,66 @@ class ModelScopeWebDAV:
         with self._upload_guard:
             self._reserved_upload_bytes = max(0, self._reserved_upload_bytes - max(0, length))
         self._upload_slots.release()
+
+    def alist_token(self) -> str:
+        key = self.password.encode("utf-8")
+        message = (self.username + "\0modelscope-manager-alist-v3").encode("utf-8")
+        return hmac.new(key, message, hashlib.sha256).hexdigest()
+
+    def validate_alist_login(self, username: str, password: str) -> bool:
+        return hmac.compare_digest(username.encode("utf-8"), self.username.encode("utf-8")) and hmac.compare_digest(
+            password.encode("utf-8"), self.password.encode("utf-8"),
+        )
+
+    def auth_blocked(self, client: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            started, count, blocked_until = self._auth_failures.get(client, (now, 0, 0.0))
+            if blocked_until > now:
+                return True
+            if now - started > AUTH_FAILURE_WINDOW_SECONDS:
+                self._auth_failures.pop(client, None)
+            return False
+
+    def record_auth(self, client: str, success: bool) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if success:
+                self._auth_failures.pop(client, None)
+                return
+            started, count, blocked_until = self._auth_failures.get(client, (now, 0, 0.0))
+            if now - started > AUTH_FAILURE_WINDOW_SECONDS:
+                started, count = now, 0
+            count += 1
+            if count >= AUTH_MAX_FAILURES:
+                blocked_until = now + AUTH_BLOCK_SECONDS
+            self._auth_failures[client] = (started, count, blocked_until)
+
+    def resolve_direct_url(self, node: DavNode) -> str:
+        """Return a client-consumable upstream URL without transferring the file.
+
+        Public repositories can expose the official ModelScope URL as-is.  A
+        private repository needs one authenticated metadata request to obtain
+        its short-lived object-storage URL.  If ModelScope does not redirect,
+        the caller can explicitly fall back to this gateway.
+        """
+        if node.repo is None or node.is_dir:
+            return ""
+        service = self._service(public=node.public)
+        download_url = service.get_download_url(node.repo, node.remote_path)
+        if node.public or node.repo.visibility.strip().lower() in {"public", "open"}:
+            return download_url
+        get_headers = getattr(service, "get_download_headers", None)
+        headers = get_headers(node.repo, download_url) if get_headers else modelscope_token_headers(
+            download_url, service.token, include_session_cookie=True,
+        )
+        headers["Range"] = "bytes=0-0"
+        response = safe_urlopen(Request(download_url, headers=headers, method="GET"), timeout=30)
+        try:
+            direct_url = response.geturl()
+        finally:
+            response.close()
+        return direct_url if direct_url != download_url else ""
     @property
     def running(self) -> bool:
         return bool(self._thread and self._thread.is_alive())
@@ -203,6 +272,8 @@ class ModelScopeWebDAV:
     @staticmethod
     def clean_path(raw: str) -> str:
         path = unquote(urlparse(raw).path).replace("\\", "/")
+        if len(path) > WEBDAV_MAX_PATH_LENGTH:
+            raise ValueError("path is too long")
         parts = [part for part in path.split("/") if part not in ("", ".")]
         if ".." in parts:
             raise ValueError("invalid path")
@@ -449,10 +520,11 @@ class ModelScopeWebDAV:
             if mount is not None:
                 source_node = self._resolve_builtin(mount.source)
                 if source_node is None:
-                    continue
-                result = self._aliased_node(
-                    source_node, custom_path, tail, mount.source, mapping.read_only,
-                )
+                    result = DavNode(custom_path, tail, True, read_only=mapping.read_only)
+                else:
+                    result = self._aliased_node(
+                        source_node, custom_path, tail, mount.source, mapping.read_only,
+                    )
             else:
                 result = DavNode(custom_path, tail, True, read_only=mapping.read_only)
             # Explicit virtual folders/mounts win over same-name source children.
@@ -551,14 +623,22 @@ class ModelScopeWebDAV:
 class _WebDAVHandler(BaseHTTPRequestHandler):
     manager: ModelScopeWebDAV
     protocol_version = "HTTP/1.1"
+    server_version = "ModelScopeManager/1.0.9"
+    sys_version = ""
 
     def log_message(self, format, *args):
         return
 
     def _authorized(self) -> bool:
+        client = str(self.client_address[0])
+        if self.manager.auth_blocked(client):
+            self._error(429, "Too many authentication failures")
+            return False
         expected = base64.b64encode(f"{self.manager.username}:{self.manager.password}".encode()).decode()
         if hmac.compare_digest(self.headers.get("Authorization", ""), "Basic " + expected):
+            self.manager.record_auth(client, True)
             return True
+        self.manager.record_auth(client, False)
         # A PROPFIND request commonly has an XML body.  Do not leave that body
         # unread on a persistent connection: WebDAV clients may reuse the
         # connection for the authenticated retry and corrupt the HTTP stream.
@@ -584,7 +664,8 @@ class _WebDAVHandler(BaseHTTPRequestHandler):
         return "dav" if path == "/dav" or path.startswith("/dav/") else ""
 
     def _error(self, status: int, message: str) -> None:
-        body = message.encode("utf-8")
+        safe_message = "".join(character for character in str(message) if character >= " " or character in "\t").strip()
+        body = safe_message[:512].encode("utf-8")
         self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -597,7 +678,7 @@ class _WebDAVHandler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self.send_response(200)
         self.send_header("DAV", "1")
-        self.send_header("Allow", "OPTIONS, PROPFIND, HEAD, GET, PUT, MKCOL")
+        self.send_header("Allow", "OPTIONS, PROPFIND, HEAD, GET, POST, PUT, MKCOL")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -606,6 +687,9 @@ class _WebDAVHandler(BaseHTTPRequestHandler):
             return
         try:
             body_length = int(self.headers.get("Content-Length", "0") or 0)
+            if body_length < 0 or body_length > WEBDAV_MAX_PROPFIND_BODY:
+                self._error(413, "PROPFIND request body is too large")
+                return
             if body_length:
                 self.rfile.read(body_length)
             node = self.manager.resolve(self._resource_path())
@@ -647,7 +731,156 @@ class _WebDAVHandler(BaseHTTPRequestHandler):
         self._serve_file(head_only=True)
 
     def do_GET(self):
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if path == "/api/public/settings":
+            self._json_response({"allow_mounted": "true"})
+            return
+        if path == "/api/me":
+            if not self._alist_authorized():
+                self._json_error(401, "Unauthorized")
+                return
+            self._json_response({
+                "id": 1,
+                "username": self.manager.username,
+                "base_path": "/",
+                "role": 2,
+                "disabled": False,
+                "permission": 0,
+            })
+            return
         self._serve_file(head_only=False)
+
+    def do_POST(self):
+        path = urlparse(self.path).path.rstrip("/")
+        if path == "/api/auth/login":
+            client = str(self.client_address[0])
+            if self.manager.auth_blocked(client):
+                self._json_error(429, "Too many authentication failures")
+                return
+            payload = self._read_json_body()
+            if payload is None:
+                return
+            username = str(payload.get("username", ""))[:256]
+            password = str(payload.get("password", ""))[:1024]
+            if not self.manager.validate_alist_login(username, password):
+                self.manager.record_auth(client, False)
+                self._json_error(401, "Invalid username or password")
+                return
+            self.manager.record_auth(client, True)
+            self._json_response({"token": self.manager.alist_token()})
+            return
+        if path not in {"/api/fs/list", "/api/fs/get"}:
+            self._json_error(404, "API endpoint not found")
+            return
+        if not self._alist_authorized():
+            self._json_error(401, "Unauthorized")
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        try:
+            node = self.manager.resolve(str(payload.get("path", "/")))
+            if node is None:
+                self._json_error(404, "Object not found")
+                return
+            if path == "/api/fs/list":
+                if not node.is_dir:
+                    self._json_error(400, "Path is not a directory")
+                    return
+                children = self.manager.children(node)
+                page = max(1, int(payload.get("page", 1) or 1))
+                per_page = int(payload.get("per_page", 0) or 0)
+                if per_page > 0:
+                    start = (page - 1) * min(per_page, 10000)
+                    visible = children[start:start + min(per_page, 10000)]
+                else:
+                    visible = children
+                self._json_response({
+                    "content": [self._alist_object(child) for child in visible],
+                    "total": len(children),
+                    "readme": "",
+                    "write": False,
+                    "provider": "ModelScope Manager",
+                })
+                return
+            raw_url = ""
+            if not node.is_dir:
+                raw_url = self.manager.resolve_direct_url(node) or self._gateway_url(node)
+            data = self._alist_object(node)
+            data.update({"raw_url": raw_url, "readme": "", "provider": "ModelScope Manager"})
+            self._json_response(data)
+        except ValueError as exc:
+            self._json_error(400, str(exc))
+        except HTTPError as exc:
+            self._json_error(exc.code, "ModelScope rejected the direct-link request")
+        except Exception:
+            self._json_error(502, "Unable to resolve the ModelScope object")
+
+    def _alist_authorized(self) -> bool:
+        client = str(self.client_address[0])
+        if self.manager.auth_blocked(client):
+            return False
+        supplied = self.headers.get("Authorization", "").strip()
+        if supplied.lower().startswith("bearer "):
+            supplied = supplied[7:].strip()
+        valid = hmac.compare_digest(supplied, self.manager.alist_token())
+        self.manager.record_auth(client, valid)
+        return valid
+
+    def _read_json_body(self) -> dict | None:
+        try:
+            length = int(self.headers.get("Content-Length", "0") or 0)
+        except ValueError:
+            self._json_error(400, "Invalid Content-Length")
+            return None
+        if length < 0 or length > ALIST_MAX_JSON_BODY:
+            self.close_connection = True
+            self._json_error(413, "JSON request body is too large")
+            return None
+        try:
+            value = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._json_error(400, "Invalid JSON")
+            return None
+        if not isinstance(value, dict):
+            self._json_error(400, "JSON object required")
+            return None
+        return value
+
+    def _json_response(self, data, *, code: int = 200, message: str = "success") -> None:
+        body = json.dumps({"code": code, "message": message, "data": data}, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json_error(self, code: int, message: str) -> None:
+        self._json_response(None, code=code, message=message)
+
+    @staticmethod
+    def _alist_object(node: DavNode) -> dict:
+        return {
+            "name": node.name,
+            "size": max(0, int(node.size)),
+            "is_dir": bool(node.is_dir),
+            "modified": "1970-01-01T00:00:00Z",
+            "created": "1970-01-01T00:00:00Z",
+            "sign": "",
+            "thumb": "",
+            "type": 0,
+            "hashinfo": "",
+        }
+
+    def _gateway_url(self, node: DavNode) -> str:
+        local_host = str(self.connection.getsockname()[0])
+        if ":" in local_host and not local_host.startswith("["):
+            local_host = f"[{local_host}]"
+        path = quote(node.path.strip("/"), safe="/")
+        return f"http://{local_host}:{self.manager.port}/dav/{path}"
 
     def _serve_file(self, head_only: bool) -> None:
         if not self._authorized():

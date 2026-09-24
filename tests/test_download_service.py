@@ -1,4 +1,5 @@
 import hashlib
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,7 +44,10 @@ class VerificationTests(unittest.TestCase):
             DownloadSpec("medium", Path("medium"), "https://modelscope.cn/medium", 10 * 1024**2),
             DownloadSpec("large", Path("large"), "https://modelscope.cn/large", 100 * 1024**2),
         ]
-        self.assertEqual([runner._aria2_options(spec)["split"] for spec in specs], ["1", "32", "64"])
+        self.assertEqual(
+            [runner._aria2_options(spec)["stream-max-connections"] for spec in specs],
+            ["1", "32", "64"],
+        )
 
     def test_invalid_threshold_order_is_rejected(self):
         with self.assertRaises(ValueError):
@@ -77,7 +81,8 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(len(progress), 2)
 
     def test_command_uses_bundled_loopback_rpc_for_controls(self):
-        runner = Aria2DownloadRunner(Path("aria2-next.exe"), "")
+        state_dir = Path("aria2-state").resolve()
+        runner = Aria2DownloadRunner(Path("aria2-next.exe"), "", state_dir=state_dir)
         runner._rpc_port = 16800
         runner._rpc_secret = "secret"
         command = runner._command()
@@ -86,6 +91,55 @@ class VerificationTests(unittest.TestCase):
         self.assertIn("--pause=true", command)
         self.assertIn("--rpc-listen-port=16800", command)
         self.assertIn("--rpc-secret=secret", command)
+        self.assertIn(f"--state-dir={state_dir}", command)
+        self.assertIn("--stream-max-connections=1", command)
+        self.assertNotIn("--split=1", command)
+        self.assertNotIn("--max-connection-per-server=1", command)
+
+    def test_legacy_control_file_restarts_instead_of_reusing_sparse_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "partial.bin"
+            path.write_bytes(b"partial")
+            Path(str(path) + ".aria2").write_bytes(b"legacy")
+            spec = DownloadSpec("partial.bin", path, "https://example.test/partial.bin", 100)
+            updates = []
+            runner = Aria2DownloadRunner(Path("aria2-next.exe"), "")
+            pending, verified = runner._prepare_existing([spec], lambda *args: updates.append(args))
+            self.assertEqual((pending, verified), ([spec], 0))
+            self.assertFalse(path.exists())
+            self.assertFalse(Path(str(path) + ".aria2").exists())
+            self.assertEqual(updates[-1][-1], "旧版断点格式不兼容，将重新下载")
+
+    def test_native_state_preserves_sparse_full_length_payload_for_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "partial.bin"
+            path.write_bytes(b"\0" * 100)
+            state_dir = root / "state"
+            database = state_dir / "stream" / "state.db"
+            database.parent.mkdir(parents=True)
+            connection = sqlite3.connect(database)
+            try:
+                connection.execute(
+                    "CREATE TABLE downloads(path TEXT, completed_length INTEGER, total_length INTEGER)"
+                )
+                connection.execute(
+                    "INSERT INTO downloads VALUES (?, ?, ?)", (str(path), 25, 100),
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            spec = DownloadSpec(
+                "partial.bin", path, "https://example.test/partial.bin", 100,
+                hashlib.sha256(b"complete" * 12 + b"xxxx").hexdigest(),
+            )
+            updates = []
+            runner = Aria2DownloadRunner(Path("aria2-next.exe"), "", state_dir=state_dir)
+            pending, verified = runner._prepare_existing([spec], lambda *args: updates.append(args))
+            self.assertEqual((pending, verified), ([spec], 0))
+            self.assertTrue(path.exists())
+            self.assertEqual(updates[-1][2], 25)
+            self.assertEqual(updates[-1][-1], "发现 aria2-next 原生断点，尝试恢复")
 
     def test_command_and_runtime_apply_dynamic_download_limit(self):
         limits = [2 * 1024 * 1024]

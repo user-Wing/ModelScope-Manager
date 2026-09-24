@@ -10,13 +10,18 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QMessageBox, QTableWidgetItem, QTimeEdit
 from pathlib import Path
 from .app_helpers import PUBLIC_ACCOUNT_ID, find_available_port, format_speed
-from .app_workers import FFmpegInstallThread, FolderIndexThread, PotPlayerInstallThread
+from .app_workers import FFmpegInstallThread, FolderIndexThread, PotPlayerInstallThread, TaskThread
 from .download_service import Aria2Tuning, DownloadSpec
 from .player_installer import POTPLAYER_ARCHIVE_SHA256, POTPLAYER_ARCHIVE_SIZE, POTPLAYER_REMOTE_PATH, POTPLAYER_REPOSITORY, find_potplayer
-from .plugin_installer import FFMPEG_ARCHIVE_SHA256, FFMPEG_ARCHIVE_SIZE, FFMPEG_REMOTE_PATH, FFMPEG_REPOSITORY, find_installed_ffmpeg
+from .plugin_installer import (
+    FFMPEG_ARCHIVE_SHA256, FFMPEG_ARCHIVE_SIZE, FFMPEG_REMOTE_PATH, FFMPEG_REPOSITORY,
+    RCLONE_ARCHIVE_SHA256, RCLONE_ARCHIVE_SIZE, RCLONE_REMOTE_PATH, RCLONE_REPOSITORY,
+    WINFSP_INSTALLER_SHA256, WINFSP_INSTALLER_SIZE, WINFSP_REMOTE_PATH, WINFSP_REPOSITORY,
+    find_installed_ffmpeg, find_installed_rclone, install_rclone, install_winfsp, winfsp_installed,
+)
 from .security import store_secret
 from .service import ModelScopeService, MultiAccountService, RemoteEntry, Repository, configure_upload_limit_supplier
-from .storage import FFMPEG_DIR, PLAYER_DOWNLOAD_DIR, PLUGIN_DOWNLOAD_DIR, POTPLAYER_DIR
+from .storage import FFMPEG_DIR, PLAYER_DOWNLOAD_DIR, PLUGIN_DOWNLOAD_DIR, POTPLAYER_DIR, RCLONE_DIR, SEVEN_ZIP_ZSTD_EXE
 from .transfer_policy import SpeedRule, TransferPolicy
 from .webdav_server import ModelScopeWebDAV
 
@@ -416,6 +421,116 @@ class IntegrationsMixin:
         if executable:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(executable.parent)))
 
+    def _refresh_rclone_status(self) -> None:
+        if not hasattr(self, "rclone_status"):
+            return
+        available = find_installed_rclone(RCLONE_DIR) is not None
+        self.rclone_status.setText(self._t("rclone：已安装" if available else "rclone：尚未安装"))
+        self.rclone_install_button.setText(self._t("重新安装" if available else "下载并安装"))
+        self.rclone_folder_button.setEnabled(available)
+
+    def install_rclone_from_modelscope(self) -> None:
+        if self.rclone_install_thread and self.rclone_install_thread.isRunning():
+            QMessageBox.information(self, self._t("正在安装 rclone"), self._t("请等待当前解压安装完成。"))
+            return
+        PLUGIN_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        archive = PLUGIN_DOWNLOAD_DIR / "rclone.7z"
+        service = ModelScopeService("", require_token=False)
+        repo = Repository(RCLONE_REPOSITORY, "dataset", "public")
+        self.rclone_install_archive = archive
+        self.settings.setValue("plugin/rclone_install_pending", True)
+        self.rclone_status.setText(self._t("rclone：等待下载"))
+        self._enqueue_download_specs([DownloadSpec(
+            RCLONE_REMOTE_PATH, archive, service.get_download_url(repo, RCLONE_REMOTE_PATH),
+            RCLONE_ARCHIVE_SIZE, RCLONE_ARCHIVE_SHA256,
+        )])
+
+    def _start_rclone_install(self, archive: Path) -> None:
+        if self.rclone_install_thread and self.rclone_install_thread.isRunning():
+            return
+        self.rclone_status.setText(self._t("rclone：正在校验并解压"))
+        self.rclone_install_button.setEnabled(False)
+        worker = TaskThread(lambda: str(install_rclone(archive, SEVEN_ZIP_ZSTD_EXE, RCLONE_DIR)), self)
+        worker.succeeded.connect(self._rclone_installed)
+        worker.failed.connect(self._rclone_install_failed)
+        worker.finished.connect(self._rclone_install_finished)
+        worker.finished.connect(worker.deleteLater)
+        self.rclone_install_thread = worker
+        worker.start()
+
+    def _rclone_installed(self, executable: str) -> None:
+        self.settings.remove("plugin/rclone_install_pending")
+        self.rclone_install_archive = None
+        self._log(f"rclone 安装完成：{executable}")
+        QMessageBox.information(self, self._t("rclone 安装完成"), self._t("用户态固定磁盘挂载现在可以使用 rclone。"))
+
+    def _rclone_install_failed(self, error: str) -> None:
+        self.rclone_status.setText(self._t("rclone：安装失败"))
+        self._log(f"rclone 安装失败：{error}")
+        QMessageBox.warning(self, self._t("rclone 安装失败"), error)
+
+    def _rclone_install_finished(self) -> None:
+        self.rclone_install_thread = None
+        self.rclone_install_button.setEnabled(True)
+        self._refresh_rclone_status()
+
+    def open_rclone_folder(self) -> None:
+        executable = find_installed_rclone(RCLONE_DIR)
+        if executable:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(executable.parent)))
+
+    def _refresh_winfsp_status(self) -> None:
+        if not hasattr(self, "winfsp_status"):
+            return
+        available = winfsp_installed()
+        self.winfsp_status.setText(self._t("WinFsp：已安装" if available else "WinFsp：尚未安装"))
+        self.winfsp_install_button.setText(self._t("重新安装" if available else "下载并安装"))
+
+    def install_winfsp_from_modelscope(self) -> None:
+        if self.winfsp_install_thread and self.winfsp_install_thread.isRunning():
+            QMessageBox.information(self, self._t("正在安装 WinFsp"), self._t("请等待当前 MSI 安装完成。"))
+            return
+        PLUGIN_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        installer = PLUGIN_DOWNLOAD_DIR / "winfsp2025.msi"
+        service = ModelScopeService("", require_token=False)
+        repo = Repository(WINFSP_REPOSITORY, "dataset", "public")
+        self.winfsp_install_archive = installer
+        self.settings.setValue("plugin/winfsp_install_pending", True)
+        self.winfsp_status.setText(self._t("WinFsp：等待下载"))
+        self._enqueue_download_specs([DownloadSpec(
+            WINFSP_REMOTE_PATH, installer, service.get_download_url(repo, WINFSP_REMOTE_PATH),
+            WINFSP_INSTALLER_SIZE, WINFSP_INSTALLER_SHA256,
+        )])
+
+    def _start_winfsp_install(self, installer: Path) -> None:
+        if self.winfsp_install_thread and self.winfsp_install_thread.isRunning():
+            return
+        self.winfsp_status.setText(self._t("WinFsp：正在请求管理员权限安装"))
+        self.winfsp_install_button.setEnabled(False)
+        worker = TaskThread(lambda: install_winfsp(installer), self)
+        worker.succeeded.connect(self._winfsp_installed)
+        worker.failed.connect(self._winfsp_install_failed)
+        worker.finished.connect(self._winfsp_install_finished)
+        worker.finished.connect(worker.deleteLater)
+        self.winfsp_install_thread = worker
+        worker.start()
+
+    def _winfsp_installed(self, _result=None) -> None:
+        self.settings.remove("plugin/winfsp_install_pending")
+        self.winfsp_install_archive = None
+        self._log("WinFsp 安装完成")
+        QMessageBox.information(self, self._t("WinFsp 安装完成"), self._t("WinFsp 运行时已经可以供 rclone 使用。"))
+
+    def _winfsp_install_failed(self, error: str) -> None:
+        self.winfsp_status.setText(self._t("WinFsp：安装失败"))
+        self._log(f"WinFsp 安装失败：{error}")
+        QMessageBox.warning(self, self._t("WinFsp 安装失败"), error)
+
+    def _winfsp_install_finished(self) -> None:
+        self.winfsp_install_thread = None
+        self.winfsp_install_button.setEnabled(True)
+        self._refresh_winfsp_status()
+
     def add_external_player(self) -> None:
         selected, _ = QFileDialog.getOpenFileName(
             self, "选择 mpv、PotPlayer 或其他播放器", "", "播放器程序 (*.exe);;所有文件 (*)"
@@ -453,7 +568,9 @@ class IntegrationsMixin:
         host = str(self.alist_host_combo.currentData())
         shown_host = "127.0.0.1" if host == "127.0.0.1" else self._local_ip()
         self.alist_url_label.setText(self._tf(
-            "WebDAV 地址：{url}", url=f"http://{shown_host}:{self.alist_port.value()}/dav/"
+            "AList V3 地址：{alist_url}\nWebDAV 地址：{webdav_url}",
+            alist_url=f"http://{shown_host}:{self.alist_port.value()}",
+            webdav_url=f"http://{shown_host}:{self.alist_port.value()}/dav/",
         ))
         if hasattr(self, "webdav_mapping_combo"):
             self._update_webdav_mapping_preview()
@@ -522,7 +639,7 @@ class IntegrationsMixin:
         self.alist_status.setText(self._tf(
             "运行中 · 正在监听 {host}:{port}", host=bind_host, port=self.alist_port.value()
         ))
-        self._log(self._t("AList WebDAV 网关已启动"))
+        self._log(self._t("AList V3 / WebDAV 网关已启动"))
         self._refresh_tray_status()
 
     def _show_top_notice(self, message: str) -> None:
@@ -553,7 +670,7 @@ class IntegrationsMixin:
             if force:
                 self._index_refresh_pending = True
             return
-        jobs: list[tuple[ModelScopeService, Repository, bool, str]] = []
+        jobs: list[tuple[ModelScopeService, Repository, bool, str, bool]] = []
         job_keys: set[tuple[str, str, str, bool]] = set()
         for account_id, repos in self.account_repositories.items():
             token = self.session_tokens.get(account_id, "")
@@ -566,7 +683,7 @@ class IntegrationsMixin:
             for repo in repos:
                 key = (account_id, repo.repo_type, repo.repo_id, False)
                 if force or key in self.dirty_repositories:
-                    jobs.append((private_service, repo, False, account_id))
+                    jobs.append((private_service, repo, False, account_id, key in self.dirty_repositories))
                     job_keys.add(key)
         public_repos = self.public_pool_store.repositories()
         if force and public_repos:
@@ -574,7 +691,7 @@ class IntegrationsMixin:
             for repo in public_repos:
                 key = ("", repo.repo_type, repo.repo_id, True)
                 if force or key in self.dirty_repositories:
-                    jobs.append((public_service, repo, True, PUBLIC_ACCOUNT_ID))
+                    jobs.append((public_service, repo, True, PUBLIC_ACCOUNT_ID, key in self.dirty_repositories))
                     job_keys.add(key)
         if not jobs:
             return
@@ -591,10 +708,10 @@ class IntegrationsMixin:
         self._log(f"正在更新文件夹大小索引，共 {len(jobs)} 个仓库")
         worker.start()
 
-    def _folder_index_completed(self, ok: int, failed: int) -> None:
+    def _folder_index_completed(self, ok: int, failed: int, skipped: int) -> None:
         if failed:
             self.dirty_repositories.update(self.index_inflight_keys)
-        self._log(f"文件夹大小索引已更新：{ok} 个成功，{failed} 个失败")
+        self._log(f"文件夹大小索引已更新：{ok} 个刷新，{skipped} 个未变化，{failed} 个失败")
 
     def _folder_indexed(self, repo_id: str) -> None:
         if self.selected_repo and self.selected_repo.repo_id == repo_id:
@@ -636,7 +753,9 @@ class IntegrationsMixin:
 
     def _background_index_tick(self) -> None:
         if self.isHidden() or not self.isActiveWindow():
-            self._start_folder_indexing(False)
+            # Checking every repository is now cheap: FolderIndexThread skips
+            # unchanged master commits before requesting any file tree.
+            self._start_folder_indexing(True)
 
     def _prompt_for_settings(self) -> None:
         answer = QMessageBox.question(

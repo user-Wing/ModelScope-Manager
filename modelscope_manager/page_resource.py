@@ -61,6 +61,7 @@ class ResourcePageMixin:
         self.resource_search_scope.currentIndexChanged.connect(self._schedule_global_search)
         self.resource_search_type = QComboBox()
         self.resource_search_type.addItem("全部类型", "all")
+        self.resource_search_type.addItem("文件夹", "folder")
         self.resource_search_type.addItem("视频", "video")
         self.resource_search_type.addItem("图片", "image")
         self.resource_search_type.addItem("文档", "document")

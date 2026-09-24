@@ -18,7 +18,7 @@ from .app_workers import DownloadThread, ThumbnailThread, UploadThread
 from .database import AccountRecord
 from .fluent_ui import CleanComboBox, FluentSwitchButton, PanelSettingCard
 from .player_installer import POTPLAYER_ARCHIVE_SIZE
-from .plugin_installer import FFMPEG_ARCHIVE_SIZE
+from .plugin_installer import FFMPEG_ARCHIVE_SIZE, RCLONE_ARCHIVE_SIZE, WINFSP_INSTALLER_SIZE
 from .resource_monitor import ProcessResourceMonitor
 from .security import load_secret
 from .service import ModelScopeService, RemoteEntry, Repository, configure_upload_limit_supplier
@@ -28,6 +28,7 @@ from .styles import theme_qss
 from .skin_theme import render_note
 from .transfer_policy import TransferPolicy
 from .webdav_mapping import load_webdav_mappings
+from .windows_integration import current_privilege_level
 
 
 class WindowShellMixin:
@@ -124,6 +125,22 @@ class WindowShellMixin:
                 QTimer.singleShot(0, lambda: self._start_ffmpeg_extraction(archive))
             else:
                 self.ffmpeg_status.setText(self._t("FFmpeg：下载未完成，点击按钮继续"))
+        self._refresh_rclone_status()
+        if str(self.settings.value("plugin/rclone_install_pending", "false")).lower() == "true":
+            archive = PLUGIN_DOWNLOAD_DIR / "rclone.7z"
+            self.rclone_install_archive = archive
+            if archive.is_file() and archive.stat().st_size == RCLONE_ARCHIVE_SIZE:
+                QTimer.singleShot(0, lambda: self._start_rclone_install(archive))
+            else:
+                self.rclone_status.setText(self._t("rclone：下载未完成，点击按钮继续"))
+        self._refresh_winfsp_status()
+        if str(self.settings.value("plugin/winfsp_install_pending", "false")).lower() == "true":
+            installer = PLUGIN_DOWNLOAD_DIR / "winfsp2025.msi"
+            self.winfsp_install_archive = installer
+            if installer.is_file() and installer.stat().st_size == WINFSP_INSTALLER_SIZE:
+                QTimer.singleShot(0, lambda: self._start_winfsp_install(installer))
+            else:
+                self.winfsp_status.setText(self._t("WinFsp：下载未完成，点击按钮继续"))
         restore_combo_setting(self.settings, "alist/host", self.alist_host_combo, "127.0.0.1")
         self.alist_port.setValue(int(self.settings.value("alist/port", 9867)))
         self.alist_username.setText(str(self.settings.value("alist/username", "modelscope")))
@@ -611,6 +628,7 @@ class WindowShellMixin:
             "CPU": f"{sample.cpu_percent:.1f}%" if sample else "--",
             "RAM": format_size(sample.working_set_bytes) if sample else "--",
             "RT": runtime_text,
+            "AUTH": current_privilege_level(),
         }
         self.setWindowTitle(render_note(self.skin_config.top_note, values) or "ModelScope Manager")
         if hasattr(self, "status_note_label"):
@@ -934,6 +952,11 @@ class WindowShellMixin:
                 self.transfer_history_store.add(
                     "upload", str(item.path), "/" + item.target, False,
                     "程序关闭，断点和队列已保留", self._transfer_started.pop(key),
+                    account_id=str(self.upload_session_account_id or ""),
+                    repo_type=str(self.upload_session_repo.repo_type if self.upload_session_repo else ""),
+                    repo_id=str(self.upload_session_repo.repo_id if self.upload_session_repo else ""),
+                    root_source=str(item.path), root_destination="/" + item.target,
+                    root_is_dir=item.path.is_dir(),
                 )
         for spec in self.active_download_specs:
             path = str(spec.local_path)
@@ -944,6 +967,9 @@ class WindowShellMixin:
                 "download", spec.remote_path, path, False,
                 "程序关闭，断点和队列已保留",
                 self._transfer_started.pop("download:" + path, time.time()),
+                account_id=spec.account_id, repo_type=spec.repo_type, repo_id=spec.repo_id,
+                group_id=spec.history_group_id, root_source=spec.history_root,
+                root_destination=spec.history_root_local, root_is_dir=spec.history_root_is_dir,
             )
         self.thumbnail_timer.stop()
         self.thumbnail_queue.clear()
@@ -955,6 +981,7 @@ class WindowShellMixin:
                 self.download_runner.stop()
             except Exception:
                 pass
+        self._stop_all_user_vfs_mounts()
         if isinstance(self.task, DownloadThread) and self.task.isRunning():
             if not self.task.wait(15000):
                 self.task.terminate()
@@ -975,6 +1002,15 @@ class WindowShellMixin:
             self.potplayer_install_thread.wait(3000)
         if self.ffmpeg_install_thread and self.ffmpeg_install_thread.isRunning():
             self.ffmpeg_install_thread.wait(3000)
+        if self.rclone_install_thread and self.rclone_install_thread.isRunning():
+            self.rclone_install_thread.wait(3000)
+        if self.winfsp_install_thread and self.winfsp_install_thread.isRunning():
+            self.winfsp_install_thread.wait(3000)
+        if self.archive_probe_thread and self.archive_probe_thread.isRunning():
+            self.archive_probe_thread.requestInterruption()
+            if not self.archive_probe_thread.wait(3000):
+                self.archive_probe_thread.terminate()
+                self.archive_probe_thread.wait(1000)
         if self.update_check_thread and self.update_check_thread.isRunning():
             self.update_check_thread.requestInterruption()
             self.update_check_thread.wait(3000)

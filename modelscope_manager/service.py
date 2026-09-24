@@ -5,8 +5,9 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Callable, Iterable
+import re
 import threading
-from urllib.parse import parse_qs, unquote, urlparse, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 from .http_security import modelscope_token_headers
 from .local_paths import iter_contained_files, validate_upload_source
@@ -327,6 +328,67 @@ class ModelScopeService:
     def list_files(self, repo: Repository) -> list[str]:
         return [entry.path for entry in self.list_entries(repo)]
 
+    def get_revision_state(self, repo: Repository) -> str:
+        """Return a lightweight master-branch change token, or an empty fallback.
+
+        ModelScope repositories expose the exact Git master ref through smart
+        HTTP.  The revisions endpoint remains a compatibility fallback, but
+        ModelScope does not currently expose a public commit-diff/deletion
+        feed.  An empty return value deliberately means "unknown" so callers
+        fall back to a full listing rather than risking a stale index.
+        """
+        kind = "datasets" if repo.repo_type == "dataset" else "models"
+        repo_id = quote(repo.repo_id.strip("/"), safe="/")
+        session = getattr(getattr(self.api, "legacy", None), "_session", None)
+        if session is None:
+            return ""
+        git_prefix = "datasets/" if repo.repo_type == "dataset" else ""
+        git_url = f"https://www.modelscope.cn/{git_prefix}{repo_id}.git/info/refs?service=git-upload-pack"
+        try:
+            with session.get(
+                git_url,
+                headers={
+                    "Accept": "application/x-git-upload-pack-advertisement",
+                    "User-Agent": "git/2.45 ModelScope-Manager/1.0.9",
+                },
+                timeout=20,
+            ) as response:
+                response.raise_for_status()
+                content = bytes(response.content)
+            match = re.search(
+                rb"(?:^|\n)[0-9a-f]{4}([0-9a-f]{40,64}) refs/heads/master(?:\n|\x00)",
+                content,
+            )
+            if match:
+                return "git:" + match.group(1).decode("ascii")
+        except Exception:
+            pass
+        # Older/private endpoints may not advertise Git refs.  Keep the
+        # documented revisions API as a conservative timestamp fallback.
+        url = f"https://modelscope.cn/api/v1/{kind}/{repo_id}/revisions"
+        try:
+            with session.get(url, timeout=20) as response:
+                response.raise_for_status()
+                body = response.json()
+        except Exception:
+            return ""
+        if not isinstance(body, dict) or body.get("Success") is False:
+            return ""
+        data = body.get("Data", body)
+        revision_map = data.get("RevisionMap", {}) if isinstance(data, dict) else {}
+        branches = revision_map.get("Branches", []) if isinstance(revision_map, dict) else []
+        for branch in branches if isinstance(branches, list) else []:
+            if not isinstance(branch, dict):
+                continue
+            name = str(branch.get("Name") or branch.get("name") or branch.get("Revision") or "")
+            if name not in {"master", "refs/heads/master"}:
+                continue
+            created = branch.get("CreatedAt") or branch.get("created_at") or branch.get("UpdatedAt") or ""
+            revision = branch.get("Revision") or branch.get("revision") or name
+            if created or revision:
+                return f"master:{revision}:{created}"
+        return ""
+
     def get_download_url(self, repo: Repository, remote_path: str) -> str:
         return self.api.legacy.get_download_url(
             repo.repo_id,
@@ -553,6 +615,9 @@ class MultiAccountService:
 
     def list_entries(self, repo: Repository) -> list[RemoteEntry]:
         return self._for(repo).list_entries(repo)
+
+    def get_revision_state(self, repo: Repository) -> str:
+        return self._for(repo).get_revision_state(repo)
 
     def get_download_url(self, repo: Repository, remote_path: str) -> str:
         return self._for(repo).get_download_url(repo, remote_path)

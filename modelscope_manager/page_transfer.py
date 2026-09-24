@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QDateTime, Qt
-from PySide6.QtWidgets import QCheckBox, QDateTimeEdit, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QProgressBar, QPushButton, QTabWidget, QTableWidget, QTextEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QCheckBox, QComboBox, QDateTimeEdit, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QProgressBar, QPushButton, QTabWidget, QTableWidget, QTextEdit, QTreeWidget, QVBoxLayout, QWidget
 from datetime import datetime, timedelta
 from qfluentwidgets import ScrollArea as FluentScrollArea
 from .app_widgets import TransferChart
@@ -229,21 +229,58 @@ class TransferPageMixin:
         history_layout = QVBoxLayout(history_page)
         history_actions = QHBoxLayout()
         history_actions.addWidget(QLabel("保存在本机数据库中的全部传输完成记录。", objectName="subtitle"))
-        history_actions.addStretch()
+        self.transfer_history_search = QLineEdit()
+        self.transfer_history_search.setClearButtonEnabled(True)
+        self.transfer_history_search.setMinimumWidth(600)
+        self.transfer_history_search.setPlaceholderText(
+            "localpath:本地路径 remotepath:远端路径 repo:仓库 direction:方向 result:结果 time:时间；空格分隔"
+        )
+        self.transfer_history_search.textChanged.connect(self._refresh_transfer_history)
+        history_actions.addWidget(self.transfer_history_search, 1)
         refresh_history = QPushButton("刷新")
         refresh_history.clicked.connect(self._refresh_transfer_history)
         history_actions.addWidget(refresh_history)
         history_layout.addLayout(history_actions)
-        self.transfer_history_table = QTableWidget(0, 7)
-        self.transfer_history_table.setHorizontalHeaderLabels(["方向", "原始文件/目录", "目标", "结果", "耗时", "完成时间", "详情"])
-        history_header = self.transfer_history_table.horizontalHeader()
+        history_filters = QHBoxLayout()
+        self.transfer_history_direction = QComboBox()
+        self.transfer_history_direction.addItem("全部方向", "all")
+        self.transfer_history_direction.addItem("上传", "upload")
+        self.transfer_history_direction.addItem("下载", "download")
+        self.transfer_history_result = QComboBox()
+        self.transfer_history_result.addItem("全部结果", "all")
+        self.transfer_history_result.addItem("成功", "success")
+        self.transfer_history_result.addItem("失败", "failed")
+        self.transfer_history_time = QComboBox()
+        self.transfer_history_time.addItem("全部时间", 0)
+        self.transfer_history_time.addItem("今天", 1)
+        self.transfer_history_time.addItem("最近 7 天", 7)
+        self.transfer_history_time.addItem("最近 30 天", 30)
+        self.transfer_history_repo = QComboBox()
+        self.transfer_history_repo.addItem("全部仓库", "")
+        for control in (
+            self.transfer_history_direction, self.transfer_history_result,
+            self.transfer_history_time, self.transfer_history_repo,
+        ):
+            control.currentIndexChanged.connect(self._refresh_transfer_history)
+            history_filters.addWidget(control)
+        history_filters.addStretch()
+        self.transfer_history_count = QLabel(objectName="subtitle")
+        history_filters.addWidget(self.transfer_history_count)
+        history_layout.addLayout(history_filters)
+        self.transfer_history_tree = QTreeWidget()
+        self.transfer_history_tree.setHeaderLabels(["方向", "原始文件/目录", "目标", "结果", "耗时", "完成时间", "详情"])
+        history_header = self.transfer_history_tree.header()
         history_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
         history_header.setMinimumSectionSize(70)
         history_header.setStretchLastSection(False)
         for column, width in enumerate((80, 300, 300, 100, 100, 170, 300)):
-            self.transfer_history_table.setColumnWidth(column, width)
-        self.transfer_history_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        history_layout.addWidget(self.transfer_history_table)
+            self.transfer_history_tree.setColumnWidth(column, width)
+        self.transfer_history_tree.setRootIsDecorated(True)
+        self.transfer_history_tree.setUniformRowHeights(True)
+        self.transfer_history_tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.transfer_history_tree.customContextMenuRequested.connect(self._show_transfer_history_menu)
+        self.transfer_history_table = self.transfer_history_tree
+        history_layout.addWidget(self.transfer_history_tree)
         self.queue_tabs.addTab(history_page, "历史记录")
         transfer_layout.addWidget(self.queue_tabs, 1)
         self.log = QTextEdit()

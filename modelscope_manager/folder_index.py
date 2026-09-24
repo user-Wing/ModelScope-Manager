@@ -63,6 +63,18 @@ class FolderSizeIndex:
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS folder_sizes_repo ON folder_sizes(public, repo_type, repo_id)"
                 )
+                connection.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS repository_index_state (
+                        public INTEGER NOT NULL,
+                        repo_type TEXT NOT NULL,
+                        repo_id TEXT NOT NULL,
+                        revision_state TEXT NOT NULL,
+                        indexed_at INTEGER NOT NULL,
+                        PRIMARY KEY (public, repo_type, repo_id)
+                    )
+                    """
+                )
                 connection.commit()
             finally:
                 connection.close()
@@ -89,6 +101,41 @@ class FolderSizeIndex:
             finally:
                 connection.close()
             self._cache[(bool(public), repo.repo_type, repo.repo_id)] = dict(sizes)
+
+    def revision_state(self, repo: Repository, public: bool = False) -> str:
+        with self._lock:
+            connection = self._connect()
+            try:
+                row = connection.execute(
+                    """SELECT revision_state FROM repository_index_state
+                       WHERE public=? AND repo_type=? AND repo_id=?""",
+                    (int(public), repo.repo_type, repo.repo_id),
+                ).fetchone()
+            finally:
+                connection.close()
+        return str(row[0]) if row else ""
+
+    def set_revision_state(self, repo: Repository, state: str, public: bool = False) -> None:
+        state = str(state or "").strip()
+        with self._lock:
+            connection = self._connect()
+            try:
+                if state:
+                    connection.execute(
+                        """INSERT INTO repository_index_state(public, repo_type, repo_id, revision_state, indexed_at)
+                           VALUES (?, ?, ?, ?, ?)
+                           ON CONFLICT(public, repo_type, repo_id)
+                           DO UPDATE SET revision_state=excluded.revision_state, indexed_at=excluded.indexed_at""",
+                        (int(public), repo.repo_type, repo.repo_id, state, int(time.time())),
+                    )
+                else:
+                    connection.execute(
+                        "DELETE FROM repository_index_state WHERE public=? AND repo_type=? AND repo_id=?",
+                        (int(public), repo.repo_type, repo.repo_id),
+                    )
+                connection.commit()
+            finally:
+                connection.close()
 
     def update_folder(self, repo: Repository, folder_path: str, entries: Iterable[RemoteEntry], public: bool = False) -> int:
         """Refresh one folder's aggregate size without rewriting the repository index."""
@@ -122,6 +169,10 @@ class FolderSizeIndex:
             try:
                 connection.execute(
                     "DELETE FROM folder_sizes WHERE public=? AND repo_type=? AND repo_id=?",
+                    (int(public), repo.repo_type, repo.repo_id),
+                )
+                connection.execute(
+                    "DELETE FROM repository_index_state WHERE public=? AND repo_type=? AND repo_id=?",
                     (int(public), repo.repo_type, repo.repo_id),
                 )
                 connection.commit()

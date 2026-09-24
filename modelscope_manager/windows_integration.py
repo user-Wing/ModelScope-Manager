@@ -3,17 +3,40 @@ from __future__ import annotations
 import base64
 import ctypes
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import winreg
 from ctypes import wintypes
+from functools import lru_cache
 from pathlib import Path
+from urllib.parse import quote
 
 
 APP_NAME = "ModelScope Manager"
 THIS_PC_CLSID = "{61D07D39-3D6D-4F80-8A06-8C8FC01B30A7}"
 WEBDAV_PARAMETERS = r"SYSTEM\CurrentControlSet\Services\WebClient\Parameters"
+RCLONE_RELATIVE_PATH = Path("embedded-tools") / "rclone" / "rclone.exe"
+
+
+@lru_cache(maxsize=1)
+def current_privilege_level() -> str:
+    """Return the current Windows token level as user, admin, or system."""
+    names = {str(os.environ.get("USERNAME", "")).casefold()}
+    try:
+        size = wintypes.DWORD(257)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if ctypes.windll.advapi32.GetUserNameW(buffer, ctypes.byref(size)):
+            names.add(buffer.value.casefold())
+    except (AttributeError, OSError):
+        pass
+    if names & {"system", "localsystem", "nt authority\\system"}:
+        return "system"
+    try:
+        return "admin" if ctypes.windll.shell32.IsUserAnAdmin() else "user"
+    except (AttributeError, OSError):
+        return "user"
 
 
 def _refresh_explorer() -> None:
@@ -69,7 +92,7 @@ def run_elevated_powershell(script: str) -> None:
     )
     command = (
         "$ErrorActionPreference='Stop'; try { "
-        "$p=Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru "
+        "$p=Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -Verb RunAs -Wait -PassThru "
         f"-ArgumentList @('-NoProfile','-NonInteractive','-EncodedCommand','{_encoded_powershell(wrapped)}'); "
         "exit $p.ExitCode } catch { ($_ | Format-List * -Force | Out-String) | "
         f"Set-Content -LiteralPath '{escaped_log}' -Encoding UTF8; exit 1 }}"
@@ -227,3 +250,140 @@ def mapped_drive_remote(letter: str) -> str:
     if result in (2250, 1200):  # not connected / not a network name
         return ""
     raise OSError(result, ctypes.FormatError(result))
+
+
+def find_rclone_executable(app_dir: Path) -> Path | None:
+    """Prefer the portable rclone, then fall back to PATH."""
+    portable = Path(app_dir) / RCLONE_RELATIVE_PATH
+    if portable.is_file():
+        return portable
+    discovered = shutil.which("rclone.exe") or shutil.which("rclone")
+    return Path(discovered) if discovered else None
+
+
+def winfsp_installed() -> bool:
+    """Return whether the WinFsp runtime required by rclone mount is installed."""
+    roots = [os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")]
+    candidates = [Path(root) / "WinFsp" / "bin" / "winfsp-x64.dll" for root in roots if root]
+    if any(path.is_file() for path in candidates):
+        return True
+    registry_paths = (r"SOFTWARE\WinFsp", r"SOFTWARE\WOW6432Node\WinFsp")
+    views = (getattr(winreg, "KEY_WOW64_64KEY", 0), getattr(winreg, "KEY_WOW64_32KEY", 0))
+    for key_path in registry_paths:
+        for view in views:
+            try:
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0, winreg.KEY_READ | view):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def drive_letter_in_use(letter: str) -> bool:
+    normalized = letter.rstrip(":").upper()
+    if len(normalized) != 1 or normalized not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
+        raise ValueError("无效盘符")
+    mask = ctypes.windll.kernel32.GetLogicalDrives()
+    return bool(mask & (1 << (ord(normalized) - ord("A"))))
+
+
+def start_user_vfs_mount(
+    letter: str,
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    path: str,
+    app_dir: Path,
+) -> subprocess.Popen:
+    """Mount the local WebDAV endpoint as a WinFsp fixed disk using rclone."""
+    if host not in {"127.0.0.1", "localhost"}:
+        raise ValueError("用户态磁盘仅允许连接本机 WebDAV，避免通过 HTTP 明文传输凭据")
+    if current_privilege_level() == "admin":
+        raise RuntimeError(
+            "当前软件以管理员权限运行；Windows 会把此令牌创建的盘符与普通权限资源管理器隔离。"
+            "请退出软件并以普通权限重新启动，再挂载用户态虚拟磁盘。"
+        )
+    executable = find_rclone_executable(app_dir)
+    if executable is None:
+        expected = Path(app_dir) / RCLONE_RELATIVE_PATH
+        raise FileNotFoundError(
+            f"未找到 rclone.exe。请将官方 rclone.exe 放到 {expected.parent}，或添加到 PATH。"
+        )
+    if not winfsp_installed():
+        raise RuntimeError("未检测到 WinFsp。请先从 https://winfsp.dev/ 安装；仅首次安装需要管理员权限。")
+    normalized = letter.rstrip(":").upper()
+    if drive_letter_in_use(normalized):
+        raise RuntimeError(f"盘符 {normalized}: 已被占用，请选择其他盘符。")
+
+    creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    obscured = ""
+    if password:
+        result = subprocess.run(
+            [str(executable), "obscure", "-"],
+            input=password + "\n",
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            creationflags=creation_flags,
+            check=False,
+        )
+        if result.returncode:
+            detail = result.stderr.strip() or f"退出代码 {result.returncode}"
+            raise RuntimeError(f"rclone 凭据处理失败：{detail}")
+        obscured = result.stdout.strip()
+
+    clean_path = "/" + path.replace("\\", "/").strip("/")
+    cache_dir = Path(app_dir) / "data" / "rclone-cache" / normalized
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    log_path = cache_dir / "mount.log"
+    log_path.unlink(missing_ok=True)
+    environment = os.environ.copy()
+    environment.update({
+        "RCLONE_CONFIG_MODELSCOPE_TYPE": "webdav",
+        "RCLONE_CONFIG_MODELSCOPE_URL": f"http://{host}:{int(port)}{quote(clean_path, safe='/')}/",
+        "RCLONE_CONFIG_MODELSCOPE_VENDOR": "other",
+        "RCLONE_CONFIG_MODELSCOPE_USER": username,
+        "RCLONE_CONFIG_MODELSCOPE_PASS": obscured,
+    })
+    command = [
+        str(executable), "mount", "modelscope:", normalized + ":",
+        # rclone 1.75 accepts the Windows in-memory config sentinel only as
+        # uppercase NUL; Python's lowercase os.devnull is rejected as exit 1.
+        "--config", "NUL",
+        "--vfs-cache-mode", "writes",
+        "--cache-dir", str(cache_dir),
+        "--volname", f"ModelScope {clean_path.strip('/') or 'dav'}",
+        "--log-file", str(log_path),
+        "--log-level", "INFO",
+    ]
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=environment,
+        creationflags=creation_flags,
+    )
+    try:
+        exit_code = process.wait(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        _refresh_explorer()
+        return process
+    try:
+        detail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-2000:]
+    except OSError:
+        detail = ""
+    suffix = f"\n{detail}" if detail else ""
+    raise RuntimeError(f"rclone 挂载进程启动失败，退出代码 {exit_code}。{suffix}")
+
+
+def stop_user_vfs_mount(process: subprocess.Popen) -> None:
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=2)

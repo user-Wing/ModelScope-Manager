@@ -9,9 +9,9 @@ import zipfile
 from functools import lru_cache
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt
+from PySide6.QtCore import QSettings, QTimer, Qt
 from PySide6.QtGui import QColor, QImage
-from PySide6.QtWidgets import QFileDialog, QMessageBox, QPushButton, QTableWidgetItem, QColorDialog
+from PySide6.QtWidgets import QCheckBox, QFileDialog, QMessageBox, QPushButton, QTableWidgetItem, QColorDialog
 
 from .fluent_ui import CleanComboBox
 from .skin_theme import (
@@ -26,11 +26,17 @@ from .windows_integration import (
     create_desktop_shortcut as create_desktop_shortcut_impl,
     create_start_menu_shortcut as create_start_menu_shortcut_impl,
     create_this_pc_shortcut as create_this_pc_shortcut_impl,
+    drive_letter_in_use,
     mapped_drive_remote,
     mount_webdav_drive,
+    start_user_vfs_mount,
+    stop_user_vfs_mount,
     unmount_webdav_drive,
     webdav_unc,
 )
+
+SKIN_ARCHIVE_MAX_MEMBERS = 256
+SKIN_ARCHIVE_MAX_UNPACKED_BYTES = 256 * 1024**2
 
 class CustomizationMixin:
     def _font_family_changed(self, *_args) -> None:
@@ -402,7 +408,12 @@ class CustomizationMixin:
     def _extract_skin_archive(archive: Path, destination: Path) -> None:
         if archive.suffix.lower() == ".zip":
             with zipfile.ZipFile(archive) as package:
-                for info in package.infolist():
+                members = package.infolist()
+                if len(members) > SKIN_ARCHIVE_MAX_MEMBERS:
+                    raise ValueError("皮肤包文件数量过多。")
+                if sum(max(0, info.file_size) for info in members) > SKIN_ARCHIVE_MAX_UNPACKED_BYTES:
+                    raise ValueError("皮肤包解压后体积过大。")
+                for info in members:
                     member = Path(info.filename.replace("\\", "/"))
                     if member.is_absolute() or ".." in member.parts:
                         raise ValueError("压缩包包含不安全的路径。")
@@ -421,12 +432,25 @@ class CustomizationMixin:
             creationflags=creation_flags, check=True,
         ).stdout
         records = listing.split("----------", 1)[-1]
-        for line in records.splitlines():
-            if not line.startswith("Path = "):
-                continue
-            member = Path(line[7:].replace("\\", "/"))
+        items: list[dict[str, str]] = []
+        for block in records.replace("\r\n", "\n").split("\n\n"):
+            fields = {}
+            for line in block.splitlines():
+                if " = " in line:
+                    name, value = line.split(" = ", 1)
+                    fields[name] = value
+            if fields.get("Path"):
+                items.append(fields)
+        if len(items) > SKIN_ARCHIVE_MAX_MEMBERS:
+            raise ValueError("皮肤包文件数量过多。")
+        if sum(max(0, int(item.get("Size", "0") or 0)) for item in items) > SKIN_ARCHIVE_MAX_UNPACKED_BYTES:
+            raise ValueError("皮肤包解压后体积过大。")
+        for item in items:
+            member = Path(item["Path"].replace("\\", "/"))
             if member.is_absolute() or ".." in member.parts:
                 raise ValueError("压缩包包含不安全的路径。")
+            if item.get("Symbolic Link") or item.get("Hard Link"):
+                raise ValueError("压缩包不能包含链接。")
         subprocess.run(
             [str(SEVEN_ZIP_ZSTD_EXE), "x", str(archive), f"-o{destination}", "-y"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -556,7 +580,7 @@ class CustomizationMixin:
             values = json.loads(raw) if raw else []
         except (TypeError, ValueError):
             values = []
-        mounts: list[dict[str, str]] = []
+        mounts: list[dict[str, object]] = []
         used: set[str] = set()
         for value in values if isinstance(values, list) else []:
             if not isinstance(value, dict):
@@ -564,9 +588,13 @@ class CustomizationMixin:
             letter = str(value.get("letter", "")).rstrip(":").upper()
             if letter not in "DEFGHIJKLMNOPQRSTUVWXYZ" or letter in used:
                 continue
-            mounts.append({"letter": letter, "path": self._valid_local_webdav_path(value.get("path", "/dav"))})
+            mounts.append({
+                "letter": letter,
+                "path": self._valid_local_webdav_path(value.get("path", "/dav")),
+                "local_disk": bool(value.get("local_disk", False)),
+            })
             used.add(letter)
-        self.webdav_local_mounts = mounts or [{"letter": "Z", "path": "/dav"}]
+        self.webdav_local_mounts = mounts or [{"letter": "Z", "path": "/dav", "local_disk": False}]
         self._render_webdav_drive_table()
 
     def _save_webdav_local_mounts(self) -> None:
@@ -614,20 +642,43 @@ class CustomizationMixin:
             )
             table.setCellWidget(row, 1, point_combo)
 
+            local_disk = QCheckBox()
+            local_disk.setChecked(bool(value.get("local_disk", False)))
+            local_disk.setToolTip(self._t("使用 rclone + WinFsp 在当前用户会话中模拟固定磁盘"))
+            local_disk.toggled.connect(
+                lambda checked, target_row=row: self._webdav_drive_row_changed(
+                    target_row, local_disk=checked
+                )
+            )
+            table.setCellWidget(row, 2, local_disk)
+
             status = QTableWidgetItem(self._t("尚未挂载"))
             status.setFlags(status.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            table.setItem(row, 2, status)
-            mount_button = QPushButton(self._t("管理员身份挂载"))
+            table.setItem(row, 3, status)
+            mount_button = QPushButton(self._t(
+                "用户态挂载" if value.get("local_disk", False) else "管理员身份挂载"
+            ))
             mount_button.clicked.connect(lambda _checked=False, target_row=row: self._mount_webdav_row(target_row))
-            table.setCellWidget(row, 3, mount_button)
+            table.setCellWidget(row, 4, mount_button)
             unmount_button = QPushButton(self._t("卸载"))
             unmount_button.clicked.connect(lambda _checked=False, target_row=row: self._unmount_webdav_row(target_row))
-            table.setCellWidget(row, 4, unmount_button)
+            table.setCellWidget(row, 5, unmount_button)
         self._rendering_webdav_drives = False
         self._refresh_webdav_drive_statuses()
 
-    def _webdav_drive_row_changed(self, row: int, *, letter: str | None = None, path: str | None = None) -> None:
+    def _webdav_drive_row_changed(
+        self,
+        row: int,
+        *,
+        letter: str | None = None,
+        path: str | None = None,
+        local_disk: bool | None = None,
+    ) -> None:
         if getattr(self, "_rendering_webdav_drives", False) or not 0 <= row < len(self.webdav_local_mounts):
+            return
+        if self._webdav_drive_is_connected(row):
+            QMessageBox.warning(self, self._t("盘符仍在挂载"), self._t("请先卸载该盘符，再修改配置。"))
+            self._render_webdav_drive_table()
             return
         if letter is not None:
             duplicate = next((index for index, item in enumerate(self.webdav_local_mounts) if index != row and item["letter"] == letter), None)
@@ -638,8 +689,13 @@ class CustomizationMixin:
             self.webdav_local_mounts[row]["letter"] = letter
         if path is not None:
             self.webdav_local_mounts[row]["path"] = self._valid_local_webdav_path(path)
+        if local_disk is not None:
+            self.webdav_local_mounts[row]["local_disk"] = bool(local_disk)
         self._save_webdav_local_mounts()
-        self._refresh_webdav_drive_statuses()
+        if local_disk is not None:
+            self._render_webdav_drive_table()
+        else:
+            self._refresh_webdav_drive_statuses()
 
     def _add_webdav_drive_mapping(self) -> None:
         used = {item["letter"] for item in self.webdav_local_mounts}
@@ -647,7 +703,7 @@ class CustomizationMixin:
         if not letter:
             QMessageBox.warning(self, self._t("无法添加盘符"), self._t("没有可用的盘符可供配置。"))
             return
-        self.webdav_local_mounts.append({"letter": letter, "path": "/dav"})
+        self.webdav_local_mounts.append({"letter": letter, "path": "/dav", "local_disk": False})
         self._save_webdav_local_mounts()
         self._render_webdav_drive_table()
         self.webdav_drive_table.selectRow(len(self.webdav_local_mounts) - 1)
@@ -656,16 +712,12 @@ class CustomizationMixin:
         row = self.webdav_drive_table.currentRow()
         if not 0 <= row < len(self.webdav_local_mounts):
             return
-        try:
-            connected = bool(mapped_drive_remote(self.webdav_local_mounts[row]["letter"]))
-        except OSError:
-            connected = False
-        if connected:
+        if self._webdav_drive_is_connected(row):
             QMessageBox.warning(self, self._t("盘符仍在挂载"), self._t("请先卸载该盘符，再删除配置。"))
             return
         self.webdav_local_mounts.pop(row)
         if not self.webdav_local_mounts:
-            self.webdav_local_mounts.append({"letter": "Z", "path": "/dav"})
+            self.webdav_local_mounts.append({"letter": "Z", "path": "/dav", "local_disk": False})
         self._save_webdav_local_mounts()
         self._render_webdav_drive_table()
 
@@ -691,12 +743,22 @@ class CustomizationMixin:
         if not hasattr(self, "webdav_drive_table"):
             return
         for row, value in enumerate(self.webdav_local_mounts):
-            item = self.webdav_drive_table.item(row, 2)
+            item = self.webdav_drive_table.item(row, 3)
             if item is None:
                 continue
+            letter = str(value["letter"])
+            process = self._user_vfs_processes().get(letter)
+            if process is not None and process.poll() is not None:
+                self._user_vfs_processes().pop(letter, None)
+                process = None
+            if process is not None:
+                active = drive_letter_in_use(letter)
+                item.setText(self._t("正常" if active else "正在挂载"))
+                item.setToolTip(self._t("rclone + WinFsp 用户态固定磁盘"))
+                continue
             try:
-                actual = mapped_drive_remote(value["letter"])
-                expected = webdav_unc("127.0.0.1", self.alist_port.value(), value["path"])
+                actual = mapped_drive_remote(letter)
+                expected = webdav_unc("127.0.0.1", self.alist_port.value(), str(value["path"]))
                 normal = bool(actual) and actual.rstrip("\\").casefold() == expected.rstrip("\\").casefold()
                 item.setText(self._t("正常" if normal else "尚未挂载"))
                 item.setToolTip(actual if actual and not normal else expected)
@@ -716,6 +778,18 @@ class CustomizationMixin:
                 self, self._t("无法直挂"), self._t("请先把监听范围改为“仅本机（127.0.0.1）”。")
             )
             return
+        value = self.webdav_local_mounts[row]
+        if value.get("local_disk", False):
+            def mount_user_disk():
+                process = start_user_vfs_mount(
+                    str(value["letter"]), "127.0.0.1", self.alist_port.value(),
+                    self.alist_username.text(), self.alist_password.text(), str(value["path"]), APP_DIR,
+                )
+                self._user_vfs_processes()[str(value["letter"])] = process
+
+            self._integration_result("用户态虚拟磁盘挂载", mount_user_disk)
+            QTimer.singleShot(1000, self._refresh_webdav_drive_statuses)
+            return
         answer = QMessageBox.warning(
             self, self._t("启用 Windows HTTP WebDAV"),
             self._t(
@@ -728,7 +802,6 @@ class CustomizationMixin:
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        value = self.webdav_local_mounts[row]
         def action():
             configure_local_http_webdav()
             mount_webdav_drive(
@@ -741,10 +814,42 @@ class CustomizationMixin:
     def _unmount_webdav_row(self, row: int) -> None:
         if not 0 <= row < len(self.webdav_local_mounts):
             return
+        letter = str(self.webdav_local_mounts[row]["letter"])
+        process = self._user_vfs_processes().pop(letter, None)
+        if process is not None:
+            self._integration_result("卸载用户态虚拟磁盘", lambda: stop_user_vfs_mount(process))
+            self._refresh_webdav_drive_statuses()
+            return
         self._integration_result(
-            "卸载 WebDAV", lambda: unmount_webdav_drive(self.webdav_local_mounts[row]["letter"])
+            "卸载 WebDAV", lambda: unmount_webdav_drive(letter)
         )
         self._refresh_webdav_drive_statuses()
+
+    def _user_vfs_processes(self) -> dict[str, subprocess.Popen]:
+        if not hasattr(self, "_active_user_vfs_mounts"):
+            self._active_user_vfs_mounts: dict[str, subprocess.Popen] = {}
+        return self._active_user_vfs_mounts
+
+    def _webdav_drive_is_connected(self, row: int) -> bool:
+        if not 0 <= row < len(self.webdav_local_mounts):
+            return False
+        letter = str(self.webdav_local_mounts[row]["letter"])
+        process = self._user_vfs_processes().get(letter)
+        if process is not None and process.poll() is None:
+            return True
+        try:
+            return bool(mapped_drive_remote(letter))
+        except OSError:
+            return False
+
+    def _stop_all_user_vfs_mounts(self) -> None:
+        processes = list(self._user_vfs_processes().values())
+        self._user_vfs_processes().clear()
+        for process in processes:
+            try:
+                stop_user_vfs_mount(process)
+            except OSError:
+                pass
 
     def mount_webdav_locally(self) -> None:
         self._mount_webdav_row(max(0, self.webdav_drive_table.currentRow()))

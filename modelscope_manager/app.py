@@ -252,6 +252,7 @@ class MainWindow(MainWindowMixin, FluentWindow):
         self.selected_repo_public = False
         self.remote_entries: list[RemoteEntry] = []
         self.remote_direct_cache: dict[str, list[RemoteEntry]] = {}
+        self.remote_archive_sources: dict[str, RemoteEntry] = {}
         self.current_directory_path = ""
         self.directory_history: list[str] = []
         self.resource_view_mode = "details"
@@ -305,6 +306,11 @@ class MainWindow(MainWindowMixin, FluentWindow):
         self.potplayer_install_thread: PotPlayerInstallThread | None = None
         self.ffmpeg_install_archive: Path | None = None
         self.ffmpeg_install_thread: FFmpegInstallThread | None = None
+        self.rclone_install_archive: Path | None = None
+        self.rclone_install_thread: QThread | None = None
+        self.winfsp_install_archive: Path | None = None
+        self.winfsp_install_thread: QThread | None = None
+        self.archive_probe_thread: QThread | None = None
         self.update_check_thread: QThread | None = None
         self.update_prepare_thread: QThread | None = None
         self.update_check_manual = False

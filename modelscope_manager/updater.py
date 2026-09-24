@@ -13,7 +13,7 @@ from typing import Callable, Iterable
 
 from .download_service import Aria2DownloadRunner, DownloadSpec
 from .service import ModelScopeService, RemoteEntry, Repository
-from .storage import APP_DIR, CONFIG_DIR, SEVEN_ZIP_ZSTD_EXE
+from .storage import APP_DIR, ARIA2_STATE_DIR, CONFIG_DIR, SEVEN_ZIP_ZSTD_EXE
 
 
 UPDATE_REPOSITORY = "ARXChem/Software-List"
@@ -149,7 +149,7 @@ def prepare_release(
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
 
-    download_runner = runner or Aria2DownloadRunner(ARIA2_EXE, "")
+    download_runner = runner or Aria2DownloadRunner(ARIA2_EXE, "", state_dir=ARIA2_STATE_DIR)
     spec = DownloadSpec(release.remote_path, archive, release.url, release.size, release.sha256)
 
     def report(completed: int, total: int, _speed: float, _eta: int) -> None:

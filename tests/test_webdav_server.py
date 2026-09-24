@@ -185,6 +185,28 @@ class WebDAVTests(unittest.TestCase):
         self.assertEqual(mounted.repo, Repository("alice/demo", "dataset", "public"))
         self.assertEqual(mounted.source_path, "datasets/alice/demo")
 
+    def test_missing_custom_mount_source_remains_as_empty_virtual_folder(self):
+        mapping = WebDAVMapping(
+            "TEST",
+            mounts=[WebDAVMount("group/Missing", "datasets/alice/deleted")],
+        )
+        gateway = ModelScopeWebDAV(
+            lambda: self.service,
+            "127.0.0.1",
+            0,
+            "user",
+            "pass",
+            custom_mappings_getter=lambda: [mapping],
+        )
+
+        group = gateway.resolve("/TEST/group")
+        missing = gateway.resolve("/TEST/group/Missing")
+
+        self.assertEqual([node.name for node in gateway.children(group)], ["Missing"])
+        self.assertIsNotNone(missing)
+        self.assertTrue(missing.is_dir)
+        self.assertEqual(gateway.children(missing), [])
+
     def test_custom_mapping_write_translation_is_case_insensitive(self):
         mapping = WebDAVMapping(
             "TEST",

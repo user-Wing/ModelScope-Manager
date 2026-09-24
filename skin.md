@@ -1,5 +1,9 @@
 # ModelScope Manager 自定义皮肤
 
+![image-20260924203210872](https://modelscope.cn/datasets/ARXChem/Pictures-Share/resolve/master/images/2026/09/58fb89c2_image-20260924203210872.png)
+
+![29cc148f_image-20260924203321645](https://modelscope.cn/datasets/ARXChem/Pictures-Share/resolve/master/images/2026/09/453f9a7b_29cc148f_image-20260924203321645.png)
+
 ## 皮肤库与切换
 
 打开「设置 → 主题设置」，可在“当前皮肤”下拉框中切换已经安装的皮肤，并直接修改“皮肤名称”。名称修改后会立即写回当前皮肤的 `skin.ini`。
@@ -39,7 +43,7 @@ color=auto
 auto_color_image=home.jpg
 random_bg=0
 top_note=ModelScope Manager [VER]
-bottom_note=上传速度：[US] | 下载速度：[DS] | CPU：[CPU] | 内存：[RAM]
+bottom_note=上传速度：[US] | 下载速度：[DS] | CPU：[CPU] | 内存：[RAM] | 权限：[AUTH]
 home.jpg=-1#70,0#45,1#55,2#65
 transfer.png=3#80,4#60,5#70
 ```
@@ -90,6 +94,7 @@ transfer.png=3#80,4#60,5#70
 | `[CPU]` | 软件当前 CPU 占用 |
 | `[RAM]` | 软件当前内存占用 |
 | `[RT]` | 软件本次运行时间 |
+| `[AUTH]` | 当前进程权限：`user`、`admin` 或 `system` |
 
 使用 `|` 分隔状态项，软件会自动按 Fluent Design 的间距显示。底部文字固定在状态栏右侧并保持从左到右排版，AList、aria2 等临时状态显示在左侧。例如：
 

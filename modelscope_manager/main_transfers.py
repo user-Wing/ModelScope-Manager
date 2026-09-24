@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import json
 import time
+import uuid
 from dataclasses import replace
 from datetime import datetime
 from PySide6.QtCore import QDateTime, QTimer, Qt
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox, QTableWidgetItem
 from pathlib import Path
-from .app_helpers import PUBLIC_ACCOUNT_ID, format_eta, format_size, format_speed, local_path_identity, running_download_percent
+from .app_helpers import PUBLIC_ACCOUNT_ID, format_eta, format_size, format_speed, local_path_identity, remote_entries_summary, running_download_percent
 from .app_workers import DownloadThread, UploadQueueItem, UploadThread
 from .backup import LocalBackupFile
 from .download_service import Aria2DownloadRunner, DownloadSpec, build_download_specs
 from .local_paths import iter_contained_files
 from .service import ModelScopeService, RemoteEntry, Repository, normalize_remote_path
+from .storage import ARIA2_STATE_DIR
+from .main_transfer_history import TransferHistoryMixin
 
 
-class TransfersMixin:
+class TransfersMixin(TransferHistoryMixin):
     """上传下载队列与传输统计行为。"""
 
     def add_remote_download(
@@ -27,13 +30,28 @@ class TransfersMixin:
         service: ModelScopeService | None = None,
         repo: Repository | None = None,
         entries: list[RemoteEntry] | None = None,
+        account_id: str | None = None,
+        destination_override: Path | None = None,
+    ) -> None:
+        self.add_remote_downloads(
+            [entry], service, repo, entries, account_id, destination_override,
+        )
+
+    def add_remote_downloads(
+        self,
+        selected: list[RemoteEntry],
+        service: ModelScopeService | None = None,
+        repo: Repository | None = None,
+        entries: list[RemoteEntry] | None = None,
+        account_id: str | None = None,
+        destination_override: Path | None = None,
     ) -> None:
         service = service or self.service
         repo = repo or self.selected_repo
         entries = self.remote_entries if entries is None else entries
-        if not service or not repo:
+        if not service or not repo or not selected:
             return
-        destination = self.download_path_edit.text().strip()
+        destination = str(destination_override) if destination_override is not None else self.download_path_edit.text().strip()
         if not destination:
             QMessageBox.information(self, self._t("需要下载路径"), self._t("请先在设置中选择默认下载路径。"))
             self._navigate(2)
@@ -45,21 +63,57 @@ class TransfersMixin:
             self._navigate(2)
             return
         try:
-            specs = build_download_specs(
-                service,
-                repo,
-                entries,
-                entry,
-                Path(destination),
+            account_id = account_id if account_id is not None else (
+                PUBLIC_ACCOUNT_ID if self.selected_repo_public else str(self.active_account_id or "")
             )
-            account_id = PUBLIC_ACCOUNT_ID if self.selected_repo_public else str(self.active_account_id or "")
-            specs = [replace(spec, account_id=account_id, repo_type=repo.repo_type, repo_id=repo.repo_id) for spec in specs]
+            specs: list[DownloadSpec] = []
+            for entry in selected:
+                item_specs = build_download_specs(service, repo, entries, entry, Path(destination))
+                if not item_specs:
+                    continue
+                group_id = uuid.uuid4().hex
+                root_name = Path(entry.path.strip("/")).name if entry.path.strip("/") else repo.repo_id.rsplit("/", 1)[-1]
+                root_local = Path(destination, root_name) if entry.is_dir else item_specs[0].local_path
+                specs.extend(replace(
+                    spec,
+                    account_id=account_id,
+                    repo_type=repo.repo_type,
+                    repo_id=repo.repo_id,
+                    history_group_id=group_id,
+                    history_root=entry.path,
+                    history_root_local=str(root_local),
+                    history_root_is_dir=entry.is_dir,
+                ) for spec in item_specs)
+            deduplicated: list[DownloadSpec] = []
+            seen_local_paths: set[str] = set()
+            for spec in specs:
+                key = str(spec.local_path).casefold()
+                if key not in seen_local_paths:
+                    seen_local_paths.add(key)
+                    deduplicated.append(spec)
+            specs = deduplicated
         except Exception as exc:
             QMessageBox.warning(self, self._t("无法添加下载"), str(exc))
             return
         if not specs:
             QMessageBox.information(self, self._t("空文件夹"), self._t("所选目录中没有可下载的文件。"))
             return
+        selected_count, file_count, total_size = remote_entries_summary(selected, entries)
+        if total_size > self._copy_threshold_bytes():
+            answer = QMessageBox.question(
+                self,
+                self._t("下载较大资源"),
+                self._tf(
+                    "选中 {selected} 项，共 {files} 个文件，合计 {size}。\n"
+                    "目标：{target}\n涉及仓库：{repo}\n\n是否添加到下载队列？",
+                    selected=selected_count, files=file_count, size=format_size(total_size),
+                    target=destination, repo=repo.repo_id,
+                ),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
         specs = self._resolve_download_conflicts(specs)
         if not specs:
             return
@@ -68,7 +122,7 @@ class TransfersMixin:
     def _resolve_download_conflicts(self, specs: list[DownloadSpec]) -> list[DownloadSpec]:
         conflicts = [
             spec for spec in specs
-            if spec.local_path.exists() or Path(str(spec.local_path) + ".aria2").exists()
+            if spec.local_path.exists()
         ]
         if not conflicts:
             return specs
@@ -280,6 +334,10 @@ class TransfersMixin:
                 "size": spec.size, "sha256": spec.sha256, "account_id": spec.account_id,
                 "repo_type": spec.repo_type, "repo_id": spec.repo_id,
                 "conflict_mode": spec.conflict_mode,
+                "history_group_id": spec.history_group_id,
+                "history_root": spec.history_root,
+                "history_root_local": spec.history_root_local,
+                "history_root_is_dir": spec.history_root_is_dir,
             }
             for spec in self.download_specs
             if self.download_states.get(str(spec.local_path), "waiting") != "completed"
@@ -308,6 +366,8 @@ class TransfersMixin:
                 int(item.get("size", 0)), str(item.get("sha256", "")), "",
                 str(item.get("account_id", "")), str(item.get("repo_type", "")), str(item.get("repo_id", "")),
                 str(item.get("conflict_mode", "resume")),
+                str(item.get("history_group_id", "")), str(item.get("history_root", "")),
+                str(item.get("history_root_local", "")), bool(item.get("history_root_is_dir", False)),
             ))
         if specs:
             # A private account may not be connected yet during startup. Keep
@@ -406,21 +466,6 @@ class TransfersMixin:
         ))
         self.upload_chart.set_data(samples, start, end)
         self.download_chart.set_data(samples, start, end)
-
-    def _refresh_transfer_history(self) -> None:
-        if not hasattr(self, "transfer_history_table"):
-            return
-        records = self.transfer_history_store.list()
-        self.transfer_history_table.setRowCount(len(records))
-        for row, record in enumerate(records):
-            values = (
-                "上传" if record.direction == "upload" else "下载",
-                record.source, record.destination, "成功" if record.success else "失败",
-                format_eta(record.duration), datetime.fromtimestamp(record.completed_at).strftime("%Y-%m-%d %H:%M:%S"),
-                record.message,
-            )
-            for column, value in enumerate(values):
-                self.transfer_history_table.setItem(row, column, QTableWidgetItem(str(value)))
 
     def start_upload(self) -> None:
         if isinstance(self.task, UploadThread) and self.task.isRunning():
@@ -540,6 +585,12 @@ class TransfersMixin:
         self.transfer_history_store.add(
             "upload", path, destination, success, message,
             self._transfer_started.pop("upload:" + path, time.time()),
+            account_id=str(self.upload_session_account_id or ""),
+            repo_type=str(self.upload_session_repo.repo_type if self.upload_session_repo else ""),
+            repo_id=str(self.upload_session_repo.repo_id if self.upload_session_repo else ""),
+            root_source=path,
+            root_destination=destination,
+            root_is_dir=Path(path).is_dir(),
         )
         self._refresh_transfer_history()
 
@@ -559,6 +610,12 @@ class TransfersMixin:
             self.transfer_history_store.add(
                 "upload", path, destination, False, message,
                 self._transfer_started.pop(history_key, time.time()),
+                account_id=str(self.upload_session_account_id or ""),
+                repo_type=str(self.upload_session_repo.repo_type if self.upload_session_repo else ""),
+                repo_id=str(self.upload_session_repo.repo_id if self.upload_session_repo else ""),
+                root_source=path,
+                root_destination=destination,
+                root_is_dir=Path(path).is_dir(),
             )
         self._refresh_transfer_history()
 
@@ -662,6 +719,7 @@ class TransfersMixin:
         runner = Aria2DownloadRunner(
             aria2_path, "", tuning,
             download_limit_supplier=lambda: self.transfer_policy.limits()[1],
+            state_dir=ARIA2_STATE_DIR,
         )
         self.download_runner = runner
         self.current_download_speed = 0.0
@@ -814,11 +872,20 @@ class TransfersMixin:
                 ffmpeg_archive = getattr(self, "ffmpeg_install_archive", None)
                 if ffmpeg_archive and local_file.resolve() == ffmpeg_archive.resolve():
                     QTimer.singleShot(0, lambda media=local_file: self._start_ffmpeg_extraction(media))
+                rclone_archive = getattr(self, "rclone_install_archive", None)
+                if rclone_archive and local_file.resolve() == rclone_archive.resolve():
+                    QTimer.singleShot(0, lambda media=local_file: self._start_rclone_install(media))
+                winfsp_installer = getattr(self, "winfsp_install_archive", None)
+                if winfsp_installer and local_file.resolve() == winfsp_installer.resolve():
+                    QTimer.singleShot(0, lambda media=local_file: self._start_winfsp_install(media))
             if state in {"completed", "failed", "stopped"} and canonical_path not in self._history_recorded:
                 self._history_recorded.add(canonical_path)
                 self.transfer_history_store.add(
                     "download", spec.remote_path, canonical_path, state == "completed", message,
                     self._transfer_started.pop("download:" + canonical_path, time.time()),
+                    account_id=spec.account_id, repo_type=spec.repo_type, repo_id=spec.repo_id,
+                    group_id=spec.history_group_id, root_source=spec.history_root,
+                    root_destination=spec.history_root_local, root_is_dir=spec.history_root_is_dir,
                 )
                 self._refresh_transfer_history()
             break
@@ -862,6 +929,9 @@ class TransfersMixin:
                 self.transfer_history_store.add(
                     "download", spec.remote_path, path, False, error,
                     self._transfer_started.pop("download:" + path, time.time()),
+                    account_id=spec.account_id, repo_type=spec.repo_type, repo_id=spec.repo_id,
+                    group_id=spec.history_group_id, root_source=spec.history_root,
+                    root_destination=spec.history_root_local, root_is_dir=spec.history_root_is_dir,
                 )
         self._refresh_transfer_history()
         self._save_transfer_queues()

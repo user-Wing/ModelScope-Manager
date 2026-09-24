@@ -41,6 +41,7 @@ class RepositorySearchMixin:
         scope.addItem("当前目录", userData="directory")
         kind = CleanComboBox()
         kind.addItem("全部类型", userData="all")
+        kind.addItem("文件夹", userData="folder")
         kind.addItem("视频", userData="video")
         kind.addItem("图片", userData="image")
         kind.addItem("文档", userData="document")
@@ -318,7 +319,7 @@ class RepositorySearchMixin:
         account_labels[PUBLIC_ACCOUNT_ID] = "Public"
         self._global_search_account_labels = account_labels
         self._global_search_type_labels = {
-            "video": self._t("视频"), "image": self._t("图片"),
+            "folder": self._t("文件夹"), "video": self._t("视频"), "image": self._t("图片"),
             "document": self._t("文档"), "archive": self._t("压缩包"),
             "other": self._t("其他"),
         }

@@ -5,18 +5,89 @@ from __future__ import annotations
 import tempfile
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QTableWidgetItem
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QLabel,
+    QMessageBox,
+    QPlainTextEdit,
+    QTableWidgetItem,
+    QVBoxLayout,
+)
 from datetime import datetime
 from pathlib import Path
 from .app_helpers import is_supported_image_file
 from .app_workers import ImageUploadThread
 from .avif_converter import AvifOptions, find_ffmpeg
+from .database import field_search_match
 from .image_bed import IMAGE_EXTENSIONS, ImageRecord
 from .service import Repository, normalize_remote_path
+from .storage import APP_DIR
+from .typora_uploader import build_typora_command
 
 
 class ImageBedMixin:
     """图床上传与记录行为。"""
+
+    def _show_image_upload_command(self) -> None:
+        account_id = str(self.image_account_combo.currentData() or "")
+        account = next((item for item in self.accounts if item.account_id == account_id), None)
+        repo_data = self.image_repo_combo.currentData()
+        repo = None
+        if isinstance(repo_data, tuple) and len(repo_data) == 2:
+            repo = next((
+                candidate for candidate in self.account_repositories.get(account_id, [])
+                if candidate.repo_type == repo_data[0] and candidate.repo_id == repo_data[1]
+            ), None)
+        if account is None or not account.token:
+            QMessageBox.warning(
+                self,
+                self._t("命令行上传不可用"),
+                self._t("所选账户没有已保存的 Token。请先在账户设置中保存凭据。"),
+            )
+            return
+        if repo is None:
+            QMessageBox.warning(
+                self,
+                self._t("图床配置无效"),
+                self._t("请选择已经验证且可写入的账户仓库。"),
+            )
+            return
+        try:
+            command = build_typora_command(
+                account_id,
+                repo,
+                normalize_remote_path(self.image_dest_edit.text()),
+                APP_DIR,
+                convert_avif=self.image_auto_avif.isChecked(),
+                avif_quality=self.avif_quality.value(),
+            )
+        except ValueError as exc:
+            QMessageBox.warning(self, self._t("路径无效"), str(exc))
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle(self._t("命令行上传选项"))
+        dialog.resize(720, 250)
+        layout = QVBoxLayout(dialog)
+        note = QLabel(self._t(
+            "在 Typora 的图像设置中选择 Custom Command，并粘贴以下命令。"
+            "Typora 会自动在命令末尾追加图片路径。私有仓库链接仍需要访问权限。"
+        ))
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        command_edit = QPlainTextEdit(command)
+        command_edit.setReadOnly(True)
+        command_edit.selectAll()
+        layout.addWidget(command_edit)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        copy_button = buttons.addButton(self._t("复制命令"), QDialogButtonBox.ButtonRole.ActionRole)
+        copy_button.clicked.connect(lambda: QApplication.clipboard().setText(command))
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.exec()
 
     def _render_image_account_options(self) -> None:
         if not hasattr(self, "image_account_combo"):
@@ -83,13 +154,28 @@ class ImageBedMixin:
     def _render_image_records(self) -> None:
         if not hasattr(self, "image_table"):
             return
-        self.image_table.setRowCount(0)
+        query = self.image_search_edit.text().strip() if hasattr(self, "image_search_edit") else ""
+        records = []
         for record in self.image_records:
+            created = datetime.fromtimestamp(record.created_at).strftime("%Y-%m-%d %H:%M")
+            cache = Path(record.cache_path)
+            if field_search_match({
+                "name": Path(record.remote_path).name,
+                "repo": record.repo_id,
+                "remotepath": record.remote_path,
+                "url": record.direct_url,
+                "cache": "已缓存" if cache.is_file() else "缓存缺失",
+                "localpath": record.cache_path,
+                "date": created,
+                "account": record.account_id,
+            }, query):
+                records.append((record, cache, created))
+        self.image_table.setRowCount(0)
+        for record, cache, created in records:
             row = self.image_table.rowCount()
             self.image_table.insertRow(row)
             name_item = QTableWidgetItem(Path(record.remote_path).name)
             name_item.setData(Qt.ItemDataRole.UserRole, record.image_id)
-            cache = Path(record.cache_path)
             if cache.is_file():
                 name_item.setIcon(QIcon(str(cache)))
             self.image_table.setItem(row, 0, name_item)
@@ -99,7 +185,11 @@ class ImageBedMixin:
             link_item.setToolTip(record.direct_url)
             self.image_table.setItem(row, 3, link_item)
             self.image_table.setItem(row, 4, QTableWidgetItem(self._t("已缓存") if cache.is_file() else self._t("缓存缺失")))
-            self.image_table.setItem(row, 5, QTableWidgetItem(datetime.fromtimestamp(record.created_at).strftime("%Y-%m-%d %H:%M")))
+            self.image_table.setItem(row, 5, QTableWidgetItem(created))
+        if hasattr(self, "image_record_count"):
+            self.image_record_count.setText(
+                self._tf("显示 {shown} / {total} 条永久记录", shown=len(records), total=len(self.image_records))
+            )
 
     def _selected_image_record(self) -> ImageRecord | None:
         row = self.image_table.currentRow() if hasattr(self, "image_table") else -1
@@ -233,19 +323,3 @@ class ImageBedMixin:
             self._open_local_media(cache_path)
         else:
             QMessageBox.information(self, self._t("缓存缺失"), self._t("本地缓存已不存在，请重新上传或从仓库下载。"))
-
-    def _remove_selected_image(self) -> None:
-        record = self._selected_image_record()
-        if not record:
-            return
-        answer = QMessageBox.question(
-            self, self._t("移除图床记录"),
-            self._t("仅移除本地记录和缓存，远端文件不会删除。是否继续？"),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        self.image_store.remove(record.image_id)
-        self.image_records = self.image_store.list_records()
-        self._render_image_records()

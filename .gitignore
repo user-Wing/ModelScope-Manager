@@ -6,3 +6,5 @@ data/
 runtime/
 dist/
 .ms_upload_cache
+embedded-tools/ffmpeg/
+embedded-tools/rclone/

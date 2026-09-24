@@ -9,7 +9,6 @@ import subprocess
 import tempfile
 import threading
 import time
-import uuid
 from PySide6.QtCore import QThread, Signal
 from PySide6.QtWidgets import QWidget
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -18,14 +17,15 @@ from datetime import datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 from urllib.request import Request
-from .app_helpers import THUMBNAIL_RENDER_SIZE, VIDEO_THUMBNAIL_SEEK_SECONDS, copy_name, repository_file_url, repository_is_public
-from .avif_converter import AvifOptions, convert_to_avif
+from .app_helpers import THUMBNAIL_RENDER_SIZE, VIDEO_THUMBNAIL_SEEK_SECONDS, copy_name
+from .avif_converter import AvifOptions
 from .backup import BackupJob, BackupStore
 from .database import AccountStore
 from .download_service import Aria2DownloadRunner, DownloadSpec
 from .folder_index import FolderSizeIndex
 from .http_security import modelscope_token_headers, safe_urlopen
 from .image_bed import IMAGE_EXTENSIONS, ImageStore
+from .image_upload import upload_image_file
 from .local_paths import iter_contained_files
 from .player_installer import install_potplayer
 from .plugin_installer import install_ffmpeg
@@ -678,32 +678,20 @@ class ImageUploadThread(QThread):
 
     def run(self) -> None:
         ok = failed = 0
-        date_folder = datetime.now().strftime("%Y/%m")
         try:
             for path in self.paths:
                 if self.isInterruptionRequested():
                     break
-                upload_path = path
-                converted_path: Path | None = None
-                remote_file_name = path.name
                 try:
-                    if self.avif_options is not None and path.suffix.lower() != ".avif":
-                        if self.ffmpeg_path is None:
-                            raise RuntimeError("未找到支持 AVIF 的 FFmpeg")
-                        converted_path = convert_to_avif(path, self.ffmpeg_path, self.avif_options)
-                        upload_path = converted_path
-                        remote_file_name = f"{path.stem}.avif"
-                    remote_name = f"{uuid.uuid4().hex[:8]}_{remote_file_name}"
-                    remote_path = normalize_remote_path(self.destination, date_folder, remote_name)
-                    self.service.upload_file_as(self.repo, upload_path, remote_path)
-                    direct_url = repository_file_url(
+                    record = upload_image_file(
+                        self.store,
+                        self.account_id,
+                        self.service,
                         self.repo,
-                        remote_path,
-                        repository_is_public(self.repo, self.service.token),
-                    )
-                    record = self.store.add(
-                        self.account_id, self.repo.repo_type, self.repo.repo_id,
-                        remote_path, direct_url, upload_path,
+                        path,
+                        self.destination,
+                        avif_options=self.avif_options,
+                        ffmpeg_path=self.ffmpeg_path,
                     )
                 except Exception as exc:
                     failed += 1
@@ -711,10 +699,7 @@ class ImageUploadThread(QThread):
                 else:
                     ok += 1
                     self.uploaded.emit(record)
-                    self.item_done.emit(str(path), True, direct_url)
-                finally:
-                    if converted_path is not None:
-                        converted_path.unlink(missing_ok=True)
+                    self.item_done.emit(str(path), True, record.direct_url)
         finally:
             for path in self.temporary_paths:
                 path.unlink(missing_ok=True)
@@ -722,13 +707,13 @@ class ImageUploadThread(QThread):
 
 class FolderIndexThread(QThread):
     repository_indexed = Signal(str)
-    completed = Signal(int, int)
+    completed = Signal(int, int, int)
 
     def __init__(
         self,
         index: FolderSizeIndex,
         entry_store: AccountStore,
-        jobs: list[tuple[ModelScopeService, Repository, bool, str]],
+        jobs: list[tuple[ModelScopeService, Repository, bool, str, bool]],
         parent: QWidget | None = None,
     ):
         super().__init__(parent)
@@ -737,18 +722,30 @@ class FolderIndexThread(QThread):
         self.jobs = jobs
 
     def run(self) -> None:
-        ok = failed = 0
-        for service, repo, public, account_id in self.jobs:
+        ok = failed = skipped = 0
+        for service, repo, public, account_id, known_dirty in self.jobs:
             if self.isInterruptionRequested():
                 break
             try:
+                state_before = service.get_revision_state(repo)
+                if not known_dirty and state_before and state_before == self.index.revision_state(repo, public):
+                    skipped += 1
+                    continue
                 entries = service.list_entries(repo)
+                state_after = service.get_revision_state(repo)
+                # Do not persist a token for a moving branch.  One bounded
+                # retry gives us a coherent snapshot without an endless loop.
+                if state_before and state_after and state_before != state_after:
+                    entries = service.list_entries(repo)
+                    stable_state = service.get_revision_state(repo)
+                    state_after = stable_state if stable_state == state_after else ""
                 self.index.update_repository(repo, entries, public)
                 if account_id:
                     self.entry_store.cache_entries(account_id, repo, entries)
+                self.index.set_revision_state(repo, state_after or state_before, public)
             except Exception:
                 failed += 1
             else:
                 ok += 1
                 self.repository_indexed.emit(repo.repo_id)
-        self.completed.emit(ok, failed)
+        self.completed.emit(ok, failed, skipped)

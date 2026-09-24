@@ -5,13 +5,25 @@ from pathlib import Path
 from unittest.mock import patch
 
 from modelscope_manager.database import (
-    AccountRecord, AccountStore, WebAccountRecord, classify_file, initialize_database,
+    AccountRecord, AccountStore, WebAccountRecord, classify_file, field_search_match,
+    initialize_database,
 )
 from modelscope_manager.service import ModelScopeService, MultiAccountService, RemoteEntry, Repository
 from modelscope_manager.web_session import ModelScopeWebSession
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_field_search_match_supports_scoped_wildcards_and_unscoped_terms(self):
+        fields = {
+            "name": "screen shot.png",
+            "repo": "alice/pictures",
+            "remotepath": "images/2026/09/screen shot.png",
+            "result": "success",
+        }
+        self.assertTrue(field_search_match(fields, 'repo:alice name:"screen shot" *.png'))
+        self.assertTrue(field_search_match(fields, "remotepath:*2026/09* result:succ*"))
+        self.assertFalse(field_search_match(fields, "repo:bob"))
+
     def test_tags_filter_entries_and_are_removed_with_missing_entries(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "manager.sqlite3"
@@ -223,8 +235,54 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(store.search_entries(file_type="document")[0].path, "docs/readme.pdf")
             self.assertEqual(store.search_entries(path_prefix="clips")[0].path, "clips/demo.MP4")
             self.assertEqual(len(store.search_entries(account_id="other")), 0)
-            self.assertEqual(len(store.repository_entries("account-a", "dataset", "alice/media")), 3)
+            self.assertEqual(len(store.repository_entries("account-a", "dataset", "alice/media")), 4)
             self.assertEqual(classify_file("bundle.tar.gz"), (".tar.gz", "archive"))
+
+    def test_entry_index_synthesizes_searchable_folders_with_aggregate_sizes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "manager.sqlite3"
+            initialize_database(path)
+            store = AccountStore(path, "device-a")
+            repo = Repository("alice/media", "dataset")
+
+            store.cache_entries("account-a", repo, [
+                RemoteEntry("clips/2026/one.mp4", 120),
+                RemoteEntry("clips/2026/two.mp4", 80),
+                RemoteEntry("docs/readme.md", 20),
+            ])
+
+            folders = store.search_entries("type:folder")
+            self.assertEqual(
+                [(entry.path, entry.size, entry.is_dir) for entry in folders],
+                [("clips/2026", 200, True), ("clips", 200, True), ("docs", 20, True)],
+            )
+            self.assertEqual(
+                [entry.path for entry in store.search_entries("name:2026")],
+                ["clips/2026"],
+            )
+
+    def test_existing_folder_sizes_are_backfilled_into_search_index(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "manager.sqlite3"
+            initialize_database(path)
+            connection = sqlite3.connect(path)
+            connection.execute(
+                "INSERT INTO repositories VALUES (?, ?, ?, ?, ?, ?)",
+                ("account-a", "dataset", "alice/media", "private", 0, 1),
+            )
+            connection.execute(
+                "INSERT INTO folder_sizes VALUES (?, ?, ?, ?, ?, ?)",
+                (0, "dataset", "alice/media", "clips/2026", 321, 2),
+            )
+            connection.commit()
+            connection.close()
+
+            initialize_database(path)
+            folders = AccountStore(path, "device-a").search_entries("type:folder")
+            self.assertEqual(
+                [(entry.path, entry.size) for entry in folders],
+                [("clips/2026", 321)],
+            )
 
     def test_remove_entry_prefixes_updates_only_the_selected_subtree(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -244,7 +302,7 @@ class DatabaseTests(unittest.TestCase):
 
             self.assertEqual(
                 [entry.path for entry in store.repository_entries("account", "dataset", "alice/demo")],
-                ["folder_escaped/keep.txt", "other.txt"],
+                ["folder_escaped", "folder_escaped/keep.txt", "other.txt"],
             )
             self.assertEqual(store.all_tags(), [])
 
@@ -261,7 +319,7 @@ class DatabaseTests(unittest.TestCase):
             entries.append(RemoteEntry("videos/2026/demo_first_middle_last.mp4", 9999))
             store.cache_entries("account", repo, entries)
 
-            self.assertEqual(len(store.search_entries()), 621)
+            self.assertEqual(len(store.search_entries()), 625)
             self.assertEqual(
                 [entry.path for entry in store.search_entries("videos first last")],
                 ["videos/2026/demo_first_middle_last.mp4"],
