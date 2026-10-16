@@ -292,7 +292,7 @@ class AppHelperTests(unittest.TestCase):
         url = MainWindow._repository_web_url(repo, "magia record/视频")
         self.assertEqual(
             url,
-            "https://www.modelscope.cn/datasets/alice/example/files?path=magia%20record/%E8%A7%86%E9%A2%91",
+            "https://www.modelscope.cn/datasets/alice/example/tree/master/magia%20record/%E8%A7%86%E9%A2%91",
         )
 
     def test_local_paths_size_counts_files_and_folders_without_nested_duplicates(self):

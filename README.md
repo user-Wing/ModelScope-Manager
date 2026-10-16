@@ -1,4 +1,4 @@
-# ModelScope Manager 1.0.9
+# ModelScope Manager 1.0.10
 
 Windows 桌面端 ModelScope 仓库资源管理器，基于 Python / PySide6 实现，使用官方 `modelscope-hub` SDK。
 
@@ -25,6 +25,8 @@ ModelScope（魔搭）是面向开发者的无限空间模型/数据集分享存
 
 ## 安装与运行
 
+当前版本为 **1.0.10**，已包含文件夹链接与跨仓库目录切换修复；便携包与 GitHub Release 草稿准备后由维护者手动上传并发布，下方保留 1.0.9 下载入口。
+
 **便携包**（推荐）：从 [GitHub Release 1.0.9](https://github.com/user-Wing/ModelScope-Manager/releases/tag/1.0.9) 下载 `1.0.9.7z`。构建包内含 Python 运行时与全部依赖，无需安装任何环境。
 
 ModelScope 镜像位于 [ARXChem/Software-List](https://modelscope.cn/datasets/ARXChem/Software-List/files) 的 `ModelScope-Manager/` 目录，也是软件内置更新器的数据源。
@@ -46,6 +48,8 @@ py -3.12 main.py
 3. 把本地文件 / 文件夹拖到右侧任意目录 → 立即上传
 4. 右键远端文件 → 下载 / 复制直链 / 标签 / 外部播放器
 5. 「资源搜索」粘贴任意公开仓库链接即可浏览（无需 Token）
+
+左侧树中已经展开的其他仓库子目录可直接点击进入，软件会同步切换所属仓库；无需先返回目标仓库根目录。文件夹的「复制链接」使用 `/tree/master/目录` 页面链接，例如 `https://www.modelscope.cn/datasets/ARXChem/Software-List/tree/master/VS-GUI`。
 
 ## 平台限制（先读）
 

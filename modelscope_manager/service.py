@@ -349,7 +349,7 @@ class ModelScopeService:
                 git_url,
                 headers={
                     "Accept": "application/x-git-upload-pack-advertisement",
-                    "User-Agent": "git/2.45 ModelScope-Manager/1.0.9",
+                    "User-Agent": "git/2.45 ModelScope-Manager/1.0.10",
                 },
                 timeout=20,
             ) as response:

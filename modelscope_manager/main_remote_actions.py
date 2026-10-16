@@ -24,8 +24,9 @@ class RemoteActionsMixin:
     @staticmethod
     def _repository_web_url(repo: Repository, folder_path: str = "") -> str:
         kind = "datasets" if repo.repo_type == "dataset" else "models"
-        base = f"https://www.modelscope.cn/{kind}/{repo.repo_id}/files"
-        return f"{base}?path={quote(folder_path, safe='/')}" if folder_path else base
+        base = f"https://www.modelscope.cn/{kind}/{quote(repo.repo_id, safe='/')}"
+        path = normalize_remote_path(folder_path)
+        return f"{base}/tree/master/{quote(path, safe='/')}" if path else f"{base}/files"
 
     def _copy_remote_link(
         self, entry: RemoteEntry, service: ModelScopeService, repo: Repository

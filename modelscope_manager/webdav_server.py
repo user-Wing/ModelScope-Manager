@@ -623,7 +623,7 @@ class ModelScopeWebDAV:
 class _WebDAVHandler(BaseHTTPRequestHandler):
     manager: ModelScopeWebDAV
     protocol_version = "HTTP/1.1"
-    server_version = "ModelScopeManager/1.0.9"
+    server_version = "ModelScopeManager/1.0.10"
     sys_version = ""
 
     def log_message(self, format, *args):

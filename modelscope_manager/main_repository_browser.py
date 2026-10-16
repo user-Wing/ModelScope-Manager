@@ -363,21 +363,28 @@ class RepositoryBrowserMixin:
         items = self.repo_list.selectedItems()
         if not items:
             return
-        selected = items[0].data(0, Qt.ItemDataRole.UserRole)
+        repo_item = items[0]
+        selected = repo_item.data(0, Qt.ItemDataRole.UserRole)
+        directory_path = None
         if isinstance(selected, RemoteEntry) and selected.is_dir:
-            iterator = QTreeWidgetItemIterator(self.remote_tree)
-            while iterator.value():
-                candidate = iterator.value()
-                entry = candidate.data(0, Qt.ItemDataRole.UserRole)
-                if isinstance(entry, RemoteEntry) and entry.path == selected.path:
-                    self.remote_tree.setCurrentItem(candidate)
-                    return
-                iterator += 1
-            return
+            directory_path = selected.path
+            while repo_item is not None and isinstance(selected, RemoteEntry):
+                repo_item = repo_item.parent()
+                selected = repo_item.data(0, Qt.ItemDataRole.UserRole) if repo_item else None
         if not (isinstance(selected, tuple) and len(selected) == 2 and isinstance(selected[1], Repository)):
             return
         account_id, repo = selected
         public = account_id == "public"
+        if (
+            directory_path is not None and self.selected_repo is not None
+            and repository_identity(self.selected_repo) == repository_identity(repo)
+            and self.selected_repo_public == public
+            and self.active_account_id == (None if public else account_id)
+        ):
+            if not self._go_to_directory(directory_path):
+                self._set_current_directory(directory_path)
+                self._render_remote_details()
+            return
         service = ModelScopeService("", require_token=False) if public else self.account_services.get(account_id)
         if service is None:
             return
@@ -390,7 +397,14 @@ class RepositoryBrowserMixin:
         self.remote_thumbnail_list.clearSelection()
         self.repo_heading.setText(f"{repo.repo_id} · {repo.repo_type}")
         self.directory_history.clear()
-        self._set_current_directory("", remember=False)
+        self.pending_search_path = ""
+        self.remote_entries = []
+        self.remote_direct_cache.clear()
+        self.remote_archive_sources.clear()
+        self._reset_thumbnail_queue([])
+        self.remote_tree.clear()
+        self._set_current_directory(directory_path or "", remember=False)
+        self._render_remote_details()
         self.refresh_files_button.setEnabled(True)
         self.new_folder_button.setEnabled(not public)
         self._update_resource_upload_actions()
@@ -404,8 +418,13 @@ class RepositoryBrowserMixin:
         if repo_item is None:
             return
         data = repo_item.data(0, Qt.ItemDataRole.UserRole)
+        directory_path = data.path if isinstance(data, RemoteEntry) and data.is_dir else None
+        while repo_item is not None and isinstance(data, RemoteEntry):
+            repo_item = repo_item.parent()
+            data = repo_item.data(0, Qt.ItemDataRole.UserRole) if repo_item else None
         if not (isinstance(data, tuple) and len(data) == 2 and isinstance(data[1], Repository)):
             return
+        signals_blocked = self.repo_list.blockSignals(True)
         while repo_item.childCount():
             repo_item.removeChild(repo_item.child(0))
         root = QTreeWidgetItem(["根目录"])
@@ -423,6 +442,9 @@ class RepositoryBrowserMixin:
             nodes[folder] = item
         repo_item.setExpanded(True)
         root.setExpanded(True)
+        if directory_path is not None:
+            self.repo_list.setCurrentItem(nodes.get(directory_path, root))
+        self.repo_list.blockSignals(signals_blocked)
 
     def _repository_context_menu(self, position) -> None:
         item = self.repo_list.itemAt(position)
@@ -465,6 +487,9 @@ class RepositoryBrowserMixin:
         if not self.selected_repo:
             return
         repo = self.selected_repo
+        service = self.service
+        self.remote_load_generation += 1
+        generation = self.remote_load_generation
         if self.selected_repo_public and not self._remote_metadata_columns_enabled():
             cached = self.account_store.repository_entries(PUBLIC_ACCOUNT_ID, repo.repo_type, repo.repo_id)
             if cached:
@@ -472,7 +497,15 @@ class RepositoryBrowserMixin:
                     RemoteEntry(entry.path, entry.size, entry.sha256, entry.is_dir) for entry in cached
                 ])
                 return
-        self._run_task(lambda: self.service.list_entries(repo), self._files_loaded, "正在读取仓库目录…")
+
+        def loaded(entries: list[RemoteEntry]) -> None:
+            if (
+                generation == self.remote_load_generation
+                and self.service is service and self.selected_repo == repo
+            ):
+                self._files_loaded(entries)
+
+        self._run_task(lambda: service.list_entries(repo), loaded, "正在读取仓库目录…")
 
     def _files_loaded(self, entries: list[RemoteEntry], persist: bool = True) -> None:
         self.remote_archive_sources.clear()

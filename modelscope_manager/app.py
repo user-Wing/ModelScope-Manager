@@ -252,6 +252,7 @@ class MainWindow(MainWindowMixin, FluentWindow):
         self.selected_repo_public = False
         self.remote_entries: list[RemoteEntry] = []
         self.remote_direct_cache: dict[str, list[RemoteEntry]] = {}
+        self.remote_load_generation = 0
         self.remote_archive_sources: dict[str, RemoteEntry] = {}
         self.current_directory_path = ""
         self.directory_history: list[str] = []
