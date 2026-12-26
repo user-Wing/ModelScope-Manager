@@ -1,3 +1,7 @@
+# 归档说明
+2.0.0版本已来，完全重写了后端SDK和功能实现。详见https://github.com/user-Wing/modelscope-manager-rs 
+1.0.X版本可直接迁移data到2.0.X版本。全部兼容。
+
 # ModelScope Manager 1.0.10
 
 Windows 桌面端 ModelScope 仓库资源管理器，基于 Python / PySide6 实现，使用官方 `modelscope-hub` SDK。
